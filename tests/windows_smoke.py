@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import sys
 import time
 
 
@@ -30,7 +31,8 @@ def windows(child):
 
 def smoke():
     stage = Path(__file__).resolve().parents[1]
-    exe = stage / 'dist/AS_Coconut_Traders_Billing/AS_Coconut_Traders_Billing.exe'
+    app_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else stage / 'dist/AS_Coconut_Traders_Billing'
+    exe = app_dir / 'AS_Coconut_Traders_Billing.exe'
     assert exe.is_file()
     for name in ('AS_Coconut_Traders_Logo.png', 'AS_Coconut_Traders_Header_Logo.png', 'Coconut_Banner.png'):
         assert (exe.parent / '_internal' / name).read_bytes() == (stage / name).read_bytes()

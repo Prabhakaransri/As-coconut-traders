@@ -44,6 +44,17 @@ jobs:
             choco install innosetup -y --no-progress
           }
           & $compiler AS_Coconut_Traders_Setup.iss
+      - name: Install in a temporary directory and launch the installed app
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82 test"
+          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.exe"
+          $params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $dest + '"'
+          $result = Start-Process -FilePath $setup.Path -ArgumentList $params -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Installer failed with code $($result.ExitCode)" }
+          $source = Get-FileHash "dist\AS_Coconut_Traders_Billing\AS_Coconut_Traders_Billing.exe"
+          $installed = Get-FileHash "$dest\AS_Coconut_Traders_Billing.exe"
+          if ($installed.Hash -ne $source.Hash) { throw "Installed app does not match build" }
+          python tests/windows_smoke.py "$dest"
       - uses: actions/upload-artifact@v4
         with:
           name: AS-Coconut-Traders-V82-Setup
