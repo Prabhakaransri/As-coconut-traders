@@ -1,5 +1,5 @@
 #define AppName "AS Coconut Traders Billing & Inventory"
-#define AppVersion "79.0"
+#define AppVersion "82.0"
 #define AppExe "AS_Coconut_Traders_Billing.exe"
 [Setup]
 AppId={{A4F2B317-77CD-4F9D-8C7E-ACCC97A0B001}
@@ -9,7 +9,7 @@ AppPublisher=AS Coconut Traders
 DefaultDirName={localappdata}\Programs\AS Coconut Traders Billing
 DefaultGroupName=AS Coconut Traders
 OutputDir=Installer_Output
-OutputBaseFilename=AS_Coconut_Traders_Setup_V79
+OutputBaseFilename=AS_Coconut_Traders_Setup_V82
 SetupIconFile=AS_Coconut_Traders.ico
 Compression=lzma
 SolidCompression=yes

@@ -1,0 +1,4 @@
+Pillow>=11
+reportlab>=4.4
+pypdf>=5
+pyinstaller>=6.14

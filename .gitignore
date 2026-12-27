@@ -20,3 +20,9 @@ build/
 dist/
 *.exe
 *.log
+Installer_Output/
+*.spec
+current_bill_draft.json
+Owner_Security/
+Customer_Bills/
+Daily_Closing_Reports/

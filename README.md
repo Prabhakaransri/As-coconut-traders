@@ -1,11 +1,28 @@
-# AS Coconut Traders
+# AS Coconut Traders · Premium Billing V82
 
-This repository currently contains CI configuration and `.gitignore`, **not the application source code**. The V77/V78 application source must be uploaded before GitHub Actions can execute the application workflow tests. Do not interpret a green syntax-only workflow as a successful application test.
+Windows desktop billing, customer accounts, supplier purchases and stock. This update builds on V81 Rev-1 (`d31c0f7`). The original logo, existing data directory and all 14 screens are retained.
 
-## Local testing
+## Upgrade safely
 
-From the extracted software folder, run `python RUN_AUTOMATED_TESTS.py` with Python, Pillow, ReportLab, Tkinter, Xvfb and poppler-utils available. Tests create a temporary database; never commit production `billing.db`, backups, invoices, or customer data.
+1. Close all previous versions. Copy the entire `%LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start` folder to a safe location. This includes the database, local receipts, settings and owner files.
+2. Use the Windows x64 installer, or extract the entire portable folder and run `AS_Coconut_Traders_Billing.exe`. Keep the adjacent `_internal` folder. Use your usual Windows account.
+3. Before the first V82 schema change the app takes a verified SQLite backup in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
+4. Verify shop identity, recent bills, customer balances and quantities. If a familiar account appears blank, close the app and check your Windows profile and original folder before entering any transactions. Never use **Complete business reset** to upgrade.
+5. Check one existing bill in **Payments & History → View bill → Print preview**. Select 80 mm paper and actual size. Physical printing depends on the installed printer and PDF viewer. WhatsApp messages and attachments need manual review and sending.
 
-## Status
+To roll back, close both versions and retain a separate copy of the whole V82 data folder. Restore the full pre-upgrade folder alongside your old application only after accounting for any transactions added since the backup. A database snapshot alone does not include external receipts or owner PIN files.
 
-Local Linux/Xvfb sample workflow checks have passed, but Windows printing, actual WhatsApp integration, Windows installer and comprehensive UI interactions remain unverified.
+## Daily work
+
+- Press F2 for a new bill. Search for a customer by name or phone, then press Enter. Choose Walk-in for exact payment. Enter quantity and rate. Press Enter on the rate to add a line. Double-click a quantity or rate to edit it.
+- **Pay this bill** deducts the customer's available advance from the current bill. **Ctrl+S** saves and opens the PDF. **Save + print** sends one print request. If the viewer fails after saving, use History to reopen the invoice.
+- **Bill balance** reflects payments recorded against one invoice. **Customer Ledger** includes opening balances and separate customer payments. The payment selector applies available account credits against the oldest outstanding bills first, without changing historical invoice amounts.
+- The new stock register links purchases and sales to their movements. Edits or reversals correct those movements while retaining the audit log. V81 Rev-1 packing-bag links are imported where they match. Older unlinked movements remain visible to avoid guessing which transaction they belonged to.
+- The daily closing report uses dated receipts, including later payments. Set the PC clock to India time for local transaction dates. The 11.30 pm IST reminder requires the app to be open. Report confirmation is the operator's record and cannot establish WhatsApp delivery.
+- A complete reset requires a PIN, a typed confirmation and a verified backup. It closes the app and preserves shop settings and the invoice number sequence. Old V80 and V81 notes describe those releases only.
+
+## Development and checks
+
+Install Python 3.13 with Tk, then run `python -m pip install -r requirements-build.txt`, `python -m unittest discover -s tests -v` and `python RUN_AUTOMATED_TESTS.py`. For a headless Linux run install Xvfb, xauth and DejaVu Sans. The test runner isolates each suite under a new temporary LOCALAPPDATA directory. It does not print or send messages.
+
+Run `BUILD_WINDOWS11.bat` for a local build. The V82 Windows workflow also checks packaged artwork and launches the EXE with a fresh database before compiling the installer. Keep databases, customer data, backup files and real receipts out of Git.

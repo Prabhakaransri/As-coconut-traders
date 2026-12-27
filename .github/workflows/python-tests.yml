@@ -16,11 +16,13 @@ jobs:
       - name: Install test dependencies
         if: hashFiles('AS_Coconut_Traders_Billing.py') != ''
         run: |
-          sudo apt-get update && sudo apt-get install -y xvfb poppler-utils python3-tk
-          python -m pip install pillow reportlab
+          sudo apt-get update && sudo apt-get install -y xvfb xauth fonts-dejavu-core python3-tk
+          python -m pip install pillow reportlab pypdf
       - name: Run sample transaction tests
         if: hashFiles('RUN_AUTOMATED_TESTS.py') != ''
-        run: python RUN_AUTOMATED_TESTS.py
+        run: |
+          python -m unittest discover -s tests -v
+          python RUN_AUTOMATED_TESTS.py
       - name: Reject operational databases
         run: |
           if find . -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' \) | grep .; then

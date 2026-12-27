@@ -1,22 +1,56 @@
-import sqlite3, tkinter as tk, csv, shutil, os, sys, webbrowser, html, base64, re, json, tempfile, hashlib, secrets, urllib.request
+import sqlite3, tkinter as tk, csv, shutil, os, sys, webbrowser, html, re, json, tempfile, hashlib, secrets
 from urllib.parse import quote
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from datetime import datetime, timedelta
 from pathlib import Path
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, Image as RLImage, KeepTogether
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_RIGHT, TA_CENTER
 from reportlab.lib.units import mm
 
 # V45 build: logos/banner live next to the script, or in PyInstaller's bundle folder when packaged as an EXE.
 BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 
-APP='AS Coconut Traders | Premium Billing V81 Final Candidate'
+APP='AS Coconut Traders | Premium Billing V82'
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'billing.db'
-con=sqlite3.connect(DB)
+con=sqlite3.connect(DB,timeout=10)
+
+def verified_backup(path):
+    """Create and verify a separate SQLite snapshot before making it visible."""
+    path=Path(path)
+    if path.resolve()==DB.resolve() or (path.exists() and path.samefile(DB)):
+        raise ValueError('Choose a different file from the live billing database.')
+    if con.in_transaction:
+        raise RuntimeError('Finish the current transaction before making a backup.')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent,suffix='.tmp',delete=False) as f:
+        tmp=Path(f.name)
+    try:
+        target=sqlite3.connect(tmp)
+        try:
+            con.backup(target)
+            if target.execute('PRAGMA integrity_check').fetchall()!=[('ok',)]:
+                raise ValueError('Backup failed the SQLite integrity check.')
+        finally:
+            target.close()
+        tmp.replace(path)
+        return path
+    finally:
+        tmp.unlink(missing_ok=True)
+
+# Capture the original schema as well as customer data before the first V82 migration.
+if DB.stat().st_size and not con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_postings'").fetchone():
+    try:
+        verified_backup(DATA/'Backups'/f'Before_V82_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
+    except Exception as exc:
+        messagebox.showerror('Upgrade paused',f'Could not back up the existing database.\n{exc}')
+        con.close()
+        raise SystemExit(1)
+
 con.execute('PRAGMA foreign_keys=ON')
 con.executescript('''
 CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT,address TEXT,gstin TEXT);
@@ -146,7 +180,118 @@ con.execute("""CREATE TRIGGER IF NOT EXISTS v43_log_stock_changes
  CASE WHEN NEW.stock>OLD.stock THEN NEW.stock-OLD.stock ELSE 0 END,
  CASE WHEN NEW.stock<OLD.stock THEN OLD.stock-NEW.stock ELSE 0 END);
  END""")
+# Keep the original stock audit intact. A posting ties a specific movement to
+# its source and carries its current register quantity. A zero posting is an
+# audited void/correction. Unattributed legacy movements remain visible.
+con.executescript("""
+CREATE INDEX IF NOT EXISTS stock_movement_product ON stock_movement_log(product_id,id);
+CREATE TABLE IF NOT EXISTS stock_postings(
+ movement_id INTEGER PRIMARY KEY REFERENCES stock_movement_log(id),
+ kind TEXT NOT NULL CHECK(kind IN ('purchase','sale')),
+ source_id INTEGER NOT NULL, day TEXT NOT NULL, quantity REAL NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS stock_live_source ON stock_postings(kind,source_id)
+ WHERE quantity<>0;
+CREATE TABLE IF NOT EXISTS stock_reset_cutoffs(
+ reset_id INTEGER PRIMARY KEY, last_movement INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS rev1_bag_stock_links(
+ purchase_id INTEGER PRIMARY KEY, movement_id INTEGER NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS rev1_voided_stock_movements(
+ movement_id INTEGER PRIMARY KEY, archive_id INTEGER NOT NULL);
+CREATE VIEW IF NOT EXISTS stock_register_movements AS
+ SELECT m.id,m.product_id,m.changed,COALESCE(p.day,substr(m.changed,1,10)) AS day,
+        COALESCE(MAX(p.quantity,0),m.qty_in) AS qty_in,
+        COALESCE(MAX(-p.quantity,0),m.qty_out) AS qty_out
+ FROM stock_movement_log m
+ LEFT JOIN stock_postings p ON p.movement_id=m.id
+ LEFT JOIN rev1_voided_stock_movements v ON v.movement_id=m.id
+ WHERE v.movement_id IS NULL AND (p.quantity IS NULL OR p.quantity<>0);
+""")
+# Import only exact Rev-1 links. Matching amounts alone cannot identify a trade.
+con.execute("""INSERT OR IGNORE INTO stock_postings
+ SELECT m.id,'purchase',p.id,substr(m.changed,1,10),p.qty
+ FROM rev1_bag_stock_links l JOIN purchases p ON p.id=l.purchase_id
+ JOIN products pr ON pr.id=p.product_id AND pr.name='Packing Bag'
+ JOIN stock_movement_log m ON m.id=l.movement_id AND m.product_id=p.product_id
+ WHERE ABS(m.qty_in-p.qty)<0.0000001
+ AND NOT EXISTS (SELECT 1 FROM rev1_voided_stock_movements WHERE movement_id=m.id)""")
 con.commit()
+
+def change_stock(product_id, delta):
+    """Apply one change inside the caller's transaction and return its audit ID."""
+    before=con.execute('SELECT COALESCE(MAX(id),0) FROM stock_movement_log').fetchone()[0]
+    updated=con.execute('''UPDATE products SET stock=MAX(0,stock+?)
+        WHERE id=? AND stock+?>=-0.00000001''',(delta,product_id,delta))
+    if not updated.rowcount:
+        name=con.execute('SELECT name FROM products WHERE id=?',(product_id,)).fetchone()
+        raise ValueError('Insufficient stock for '+name[0] if name else 'Product no longer available')
+    movement=con.execute('SELECT id FROM stock_movement_log WHERE id>? AND product_id=?',
+                         (before,product_id)).fetchone()
+    if not movement:raise ValueError('Stock quantity is too small to record.')
+    return movement[0]
+
+def stock_cutoff(product_id,day):
+    # Older reset records have just a timestamp. New resets also identify
+    # the last raw movement, so two actions in the same second stay distinct.
+    return con.execute('''SELECT c.last_movement,REPLACE(r.created,' ','T')
+        FROM bulk_product_resets r JOIN bulk_product_reset_items i ON i.reset_id=r.id
+        LEFT JOIN stock_reset_cutoffs c ON c.reset_id=r.id
+        WHERE i.product_id=? AND substr(r.created,1,10)<=?
+        ORDER BY r.created DESC,r.id DESC LIMIT 1''',(product_id,day)).fetchone() or (0,'')
+
+def post_stock(kind,source_id,product_id,quantity,created):
+    movement=change_stock(product_id,quantity)
+    today=datetime.now().date().isoformat()
+    _,cutoff=stock_cutoff(product_id,today)
+    day=created[:10] if created[:10]>=cutoff[:10] else today
+    con.execute('INSERT INTO stock_postings VALUES(?,?,?,?,?)',
+                (movement,kind,source_id,day,quantity))
+
+def post_sale_stock(item_id,product_id,quantity,created):
+    if quantity<=0:raise ValueError('Sale quantity must be positive')
+    post_stock('sale',item_id,product_id,-quantity,created)
+
+def post_purchase_stock(purchase_id):
+    product_id,qty,cost,created=con.execute(
+        'SELECT product_id,qty,unit_cost,created FROM purchases WHERE id=?',(purchase_id,)).fetchone()
+    post_stock('purchase',purchase_id,product_id,qty,created)
+    con.execute('UPDATE products SET cost=? WHERE id=?',(cost,product_id))
+
+def revise_stock(kind,source_id,product_id,old_qty,new_qty=0,created=None):
+    """Correct the original register entry, keeping both physical audit events."""
+    link=con.execute('''SELECT p.movement_id,p.day,m.changed FROM stock_postings p
+        JOIN stock_movement_log m ON m.id=p.movement_id
+        WHERE p.kind=? AND p.source_id=? AND p.quantity<>0 AND m.product_id=?
+        AND ABS(p.quantity-?)<0.0000001''',(kind,source_id,product_id,old_qty)).fetchone()
+    delta=new_qty-old_qty
+    correction=change_stock(product_id,delta) if delta else None
+    if not link:
+        # Older releases did not link all transactions. Preserve those raw
+        # adjustments rather than accidentally hiding a different transaction.
+        return
+    day=created[:10] if created else link[1]
+    cutoff_id,cutoff=stock_cutoff(product_id,datetime.now().date().isoformat())
+    prior_epoch=link[0]<=cutoff_id if cutoff_id is not None else link[2].replace(' ','T')<=cutoff
+    if not prior_epoch and day<cutoff[:10]:raise ValueError('Purchase date precedes the latest stock reset.')
+    con.execute('UPDATE stock_postings SET quantity=?,day=? WHERE movement_id=?',
+                (new_qty,day,link[0]))
+    # Corrections across a reset must remain visible in the new epoch.
+    if correction and not prior_epoch:
+        con.execute('INSERT INTO stock_postings VALUES(?,?,?,?,0)',(correction,kind,source_id,day))
+
+def revise_purchase_stock(before,after=None):
+    purchase_id,_,_,product_id,qty=before[:5]
+    if after:
+        product=con.execute('SELECT name FROM products WHERE id=?',(after[3],)).fetchone()
+        if not product:raise ValueError('The selected product no longer exists.')
+        if product[0]=='Packing Bag' and not float(after[4]).is_integer():
+            raise ValueError('Enter a whole number of bags.')
+    if after and after[3]==product_id:
+        revise_stock('purchase',purchase_id,product_id,qty,after[4],after[1])
+    else:
+        revise_stock('purchase',purchase_id,product_id,qty)
+        if after:post_stock('purchase',purchase_id,after[3],after[4],after[1])
+    con.execute('DELETE FROM rev1_bag_stock_links WHERE purchase_id=?',(purchase_id,))
+
 # V44: Preserve the customer account position at bill creation for historical PDFs.
 _invoice_cols={r[1] for r in con.execute('PRAGMA table_info(invoices)')}
 for _column in ('opening_due','opening_advance'):
@@ -196,6 +341,25 @@ def num(s,nonnegative=True):
     if not (v==v and abs(v)!=float('inf')) or (nonnegative and v<0):raise ValueError('Enter a valid non-negative number')
     return v
 
+def currency(value):
+    try:
+        amount=Decimal(str(value))
+        if not amount.is_finite() or amount<0 or amount>Decimal('999999999999.99'):
+            raise ValueError('Enter a valid, non-negative rupee amount.')
+        rounded=amount.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
+        if rounded!=amount:
+            raise ValueError('Enter at most two decimal places for a payment.')
+        return float(rounded)
+    except InvalidOperation:
+        raise ValueError('Enter a valid rupee amount.') from None
+
+def line_amount(qty,rate,tax=0):
+    try:
+        amount=Decimal(str(qty))*Decimal(str(rate))*(1+Decimal(str(tax))/100)
+        return currency(amount.quantize(Decimal('0.01'),rounding=ROUND_HALF_UP))
+    except InvalidOperation:
+        raise ValueError('Check the quantity, rate and tax.') from None
+
 def rows(q,args=()):return con.execute(q,args).fetchall()
 def combo_id(s):return int(s.split(' | ',1)[0]) if ' | ' in s else None
 
@@ -218,219 +382,254 @@ def table(parent,cols,widths=None):
 
 def fill(tree,data):
     tree.delete(*tree.get_children())
-    for r in data:tree.insert('', 'end',values=r)
+    tree.tag_configure('alt',background='#F6F9F8')
+    for i,r in enumerate(data):tree.insert('', 'end',values=r,tags=('alt',) if i%2 else ())
 
-root=tk.Tk();root.title('AS COCONUT TRADERS  |  Premium Billing V81');root.geometry('1440x900');root.minsize(1020,650)
-GREEN='#07563F';DARK='#052E25';GOLD='#D6AE52';BG='#F5F8F6';INK='#172E25'
-root.configure(bg=BG)
-style=ttk.Style();style.theme_use('clam')
-style.configure('.',font=('Segoe UI',10),background=BG,foreground=INK)
-style.configure('TFrame',background=BG)
-style.configure('TLabel',background=BG,foreground=INK)
-style.configure('TLabelframe',background=BG,bordercolor='#D9E5DC',padding=10)
-style.configure('TLabelframe.Label',background=BG,foreground=GREEN,font=('Segoe UI',11,'bold'))
-style.configure('TNotebook',background=BG,borderwidth=0)
-style.configure('TNotebook.Tab',padding=(18,12),font=('Segoe UI',10,'bold'),background='#E3EBE5',foreground=DARK)
-style.map('TNotebook.Tab',background=[('selected','#FFFFFF')],foreground=[('selected',GREEN)])
-style.configure('Treeview',rowheight=34,font=('Segoe UI',10),background='#FFFFFF',fieldbackground='#FFFFFF',foreground=INK,borderwidth=0)
-style.configure('Treeview.Heading',font=('Segoe UI',10,'bold'),background='#DDEBE2',foreground=DARK,padding=8)
-style.map('Treeview',background=[('selected','#CDE7D7')],foreground=[('selected',DARK)])
-style.configure('TButton',font=('Segoe UI',10,'bold'),padding=(12,8),background=GREEN,foreground='white',borderwidth=0)
-style.configure('Accent.TButton',font=('Segoe UI',10,'bold'),padding=(12,9),background=GOLD,foreground=DARK,borderwidth=0)
-style.map('Accent.TButton',background=[('active','#F0CE7C')])
-style.map('TButton',background=[('active','#177450')],foreground=[('active','white')])
-style.configure('TEntry',padding=6)
-style.configure('TCombobox',padding=5)
-header=tk.Frame(root,bg=DARK,height=118)
+from asct_ui import Navigation, SalesChart, configure, icon, GREEN, BG, INK, MUTED, EDGE, WHITE, FONT
+
+root=tk.Tk()
+root.title(APP)
+root.geometry(f'{min(1440,root.winfo_screenwidth()-12)}x{min(900,root.winfo_screenheight()-80)}')
+root.minsize(980,600)
+style=configure(root)
+nav=Navigation(root,BASE_DIR/'AS_Coconut_Traders_Logo.png',lambda name:nb.select(tab_pages[name]))
+header=tk.Frame(root,bg=WHITE,height=70)
 header.pack(fill='x');header.pack_propagate(False)
-# V69: Scale the complete original banner to the available header width.
-# The 1920x150 source must never be drawn unscaled (it clips on laptop screens).
-_banner_path=BASE_DIR/'Coconut_Banner.png'
-if not _banner_path.is_file():
-    _banner_path=Path(sys.executable).resolve().parent/'Coconut_Banner.png'
-if not _banner_path.is_file():
-    _banner_path=BASE_DIR/'AS_Coconut_Traders_Logo.png'
-_banner_canvas=tk.Canvas(header,bg=DARK,height=118,highlightthickness=0)
-_banner_canvas.pack(fill='both',expand=True)
-_banner_source=None
-_banner_render=None
-_banner_last_size=None
-try:
-    from PIL import Image as PILImage, ImageTk
-    if _banner_path.is_file():
-        _banner_source=PILImage.open(_banner_path).convert('RGB')
-except (ImportError, OSError):
-    _banner_source=None
-
-def draw_brand_banner(event=None):
-    global _banner_render, _banner_last_size
-    width=max(1,_banner_canvas.winfo_width())
-    height=max(1,_banner_canvas.winfo_height())
-    if (width,height)==_banner_last_size:
-        return
-    _banner_last_size=(width,height)
-    _banner_canvas.delete('all')
-    _banner_canvas.create_rectangle(0,0,width,height,fill=DARK,outline='')
-    if _banner_source is not None:
-        # Fit entire banner inside the header, keeping logo and contact line visible.
-        source_w,source_h=_banner_source.size
-        scale=min(width/source_w,height/source_h)
-        target=(max(1,int(source_w*scale)),max(1,int(source_h*scale)))
-        resized=_banner_source.resize(target,PILImage.Resampling.LANCZOS)
-        _banner_render=ImageTk.PhotoImage(resized,master=root)
-        _banner_canvas.create_image((width-target[0])//2,(height-target[1])//2,
-                                    image=_banner_render,anchor='nw')
-    else:
-        _banner_canvas.create_text(20,18,text='AS COCONUT TRADERS',anchor='nw',
-                                   fill='white',font=('Segoe UI',24,'bold'))
-        _banner_canvas.create_text(20,77,
-            text='9361866945  •  7418989798  |  ascoconuttraders.in',
-            anchor='nw',fill=GOLD,font=('Segoe UI',11,'bold'))
-_banner_canvas.bind('<Configure>',draw_brand_banner)
-style.layout('NoTabs.TNotebook.Tab', [])
-nav=tk.Frame(root,bg=BG)
-nav.pack(fill='x',padx=10,pady=(5,0))
-nb=ttk.Notebook(root,style='NoTabs.TNotebook');nb.pack(fill='both',expand=True,padx=10,pady=(3,6))
+page_title=tk.StringVar(value='Dashboard')
+tk.Label(header,textvariable=page_title,font=(FONT,18,'bold'),bg=WHITE,fg=INK).pack(side='left',padx=23)
+new_bill_btn=ttk.Button(header,text='+   New bill   F2',command=lambda:nb.select(tab_pages['New Bill']))
+new_bill_btn.pack(side='right',padx=(8,22))
+ttk.Button(header,text='Back up',style='Soft.TButton',command=lambda:backup()).pack(side='right',padx=4)
+today_text=tk.StringVar()
+tk.Label(header,textvariable=today_text,bg=WHITE,fg=MUTED,font=(FONT,10)).pack(side='right',padx=14)
+tk.Frame(root,height=1,bg=EDGE).pack(fill='x')
+nb=ttk.Notebook(root,style='NoTabs.TNotebook')
+nb.pack(fill='both',expand=True,padx=(10,1),pady=(8,0))
 tabs={}
 tab_pages={}
 tab_canvases={}
+
 def add_scrollable_page(name):
     page=ttk.Frame(nb)
     nb.add(page,text=name)
     canvas=tk.Canvas(page,bg=BG,highlightthickness=0,borderwidth=0)
     scroll=ttk.Scrollbar(page,orient='vertical',command=canvas.yview)
-    canvas.configure(yscrollcommand=scroll.set)
-    scroll.pack(side='right',fill='y')
-    canvas.pack(side='left',fill='both',expand=True)
+    xscroll=ttk.Scrollbar(page,orient='horizontal',command=canvas.xview)
+    canvas.configure(yscrollcommand=scroll.set,xscrollcommand=xscroll.set)
+    page.columnconfigure(0,weight=1)
+    page.rowconfigure(0,weight=1)
+    scroll.grid(row=0,column=1,sticky='ns')
+    canvas.grid(row=0,column=0,sticky='nsew')
     content=ttk.Frame(canvas)
     window=canvas.create_window((0,0),window=content,anchor='nw')
-    def update_region(event=None):
+    def resize_content(event=None):
+        available=canvas.winfo_width()
+        # Some legacy forms have wide tables. Keep their actions reachable at any DPI.
+        natural=content.winfo_reqwidth()
+        if name=='Dashboard':natural=750
+        width=max(available,natural)
+        if width>available:
+            xscroll.grid(row=1,column=0,sticky='ew')
+        else:
+            xscroll.grid_remove()
+            canvas.xview_moveto(0)
+        canvas.itemconfigure(window,width=width)
         canvas.configure(scrollregion=canvas.bbox('all'))
-    def resize_content(event):
-        canvas.itemconfigure(window,width=event.width)
-    content.bind('<Configure>',update_region)
+    content.bind('<Configure>',resize_content)
     canvas.bind('<Configure>',resize_content)
     tabs[name]=content
     tab_pages[name]=page
     tab_canvases[name]=canvas
     return content
 
-for name in ('Dashboard','Daily & Customer Sales','Customer Ledger','New Bill','Customers','Products & Stock','Daily Stock Register','Purchases','Packing Bags','Payments & History','Reports & Backup','Recycle Bin','Shop Settings'):
+for name in ('Dashboard','Daily & Customer Sales','Customer Ledger','New Bill','Customers','Products & Stock','Daily Stock Register','Purchases','Packing Bags','Payments & History','Reports & Backup','Recycle Bin','Shop Settings','Profit & Loss'):
     add_scrollable_page(name)
 
 def scroll_current_page(event):
-    if isinstance(getattr(event,'widget',None),(ttk.Treeview,ttk.Combobox,ttk.Scrollbar,tk.Listbox)):return
-    # Mouse wheel must not navigate pages or scroll a hidden tab.
-    widget=getattr(event,'widget',None)
-    if widget is not None:
-        try:
-            if isinstance(widget,tk.Text):return
-        except Exception:pass
-    current=nb.select()
-    for name,page in tab_pages.items():
-        if str(page)==current:
-            canvas=tab_canvases[name]
-            if canvas.bbox('all') and canvas.bbox('all')[3]>canvas.winfo_height():
-                canvas.yview_scroll(-1 if event.delta>0 else 1,'units')
-            return 'break'
-root.bind_all('<MouseWheel>',scroll_current_page,add='+')
-root.bind_all('<Button-4>',lambda e: scroll_current_page(type('ScrollEvent',(),{'delta':120,'widget':e.widget})()),add='+')
-root.bind_all('<Button-5>',lambda e: scroll_current_page(type('ScrollEvent',(),{'delta':-120,'widget':e.widget})()),add='+')
-nav_buttons={}
-for index,name in enumerate(tabs):
-    r=index//5
-    c=index%5
-    nav.grid_columnconfigure(c,weight=1)
-    b=tk.Button(nav,text=name,command=lambda n=name:nb.select(tab_pages[n]),
-              font=('Segoe UI',9,'bold'),bg='#E8EFEA',fg=DARK,
-              activebackground='#CDE7D7',relief='groove',bd=1,
-              padx=5,pady=6,wraplength=175)
-    b.grid(row=r,column=c,sticky='nsew',padx=2,pady=2)
-    nav_buttons[name]=b
+    if isinstance(event.widget,(ttk.Combobox,ttk.Scrollbar,tk.Listbox,tk.Text)):return
+    direction=-1 if event.num==4 or event.delta>0 else 1
+    if isinstance(event.widget,ttk.Treeview):
+        start,end=event.widget.yview()
+        if end-start<.9999:return
+    page=tab_canvases[nb.tab(nb.select(),'text')]
+    if page.bbox('all') and page.bbox('all')[3]>page.winfo_height():
+        page.yview_scroll(direction,'units')
+    return 'break'
+for wheel_event in ('<MouseWheel>','<Button-4>','<Button-5>'):
+    root.bind_all(wheel_event,scroll_current_page,add='+')
 
+def highlight_active_tab(event=None):
+    name=nb.tab(nb.select(),'text')
+    nav.highlight(name)
+    page_title.set(name)
+    if name=='New Bill':
+        new_bill_btn.configure(text='Save bill   Ctrl+S',command=create_invoice)
+        refresh_account_preview()
+    else:
+        new_bill_btn.configure(text='+   New bill   F2',command=lambda:nb.select(tab_pages['New Bill']))
+    if name=='Customer Ledger':
+        refresh_ledger_customers()
+        refresh_ledger()
+        refresh_account_payment_history()
+    elif name=='Dashboard':refresh_dashboard()
+    elif name=='Daily & Customer Sales':
+        refresh_sales_customers()
+        refresh_sales_report()
+    elif name=='Recycle Bin':refresh_recycle()
+    elif name=='Reports & Backup':refresh_reports()
+    elif name=='Payments & History':refresh_history()
 
-# Read-only live dashboard; never modifies the existing billing database.
+def refresh_clock():
+    today=datetime.now()
+    formatted=today.strftime('%a, %d %b %Y')
+    if formatted!=today_text.get():
+        today_text.set(formatted)
+        refresh_dashboard()
+    bill_datetime.set(today.strftime('%d %b %Y   %I:%M %p'))
+    root.after(30000,refresh_clock)
+
 dashboard=tabs['Dashboard']
-ttk.Label(dashboard,text='Business Overview',font=('Segoe UI',20,'bold'),foreground=GREEN).pack(anchor='w',padx=18,pady=(18,3))
-ttk.Label(dashboard,text='Sales, outstanding customer balances and available stock at a glance').pack(anchor='w',padx=18,pady=(0,15))
-cards=tk.Frame(dashboard,bg=BG);cards.pack(fill='x',padx=16,pady=8)
+def panel(parent,**kwargs):
+    return tk.Frame(parent,bg=WHITE,highlightbackground=EDGE,highlightthickness=1,**kwargs)
+
+def panel_title(parent,title,action=None,target=None):
+    line=tk.Frame(parent,bg=WHITE)
+    line.pack(fill='x',padx=15,pady=(12,8))
+    tk.Label(line,text=title,bg=WHITE,fg=INK,font=(FONT,12,'bold')).pack(side='left')
+    if action:
+        tk.Button(line,text=action,bg=WHITE,fg=GREEN,relief='flat',bd=0,cursor='hand2',
+                  activebackground=WHITE,activeforeground=GREEN,font=(FONT,9,'bold'),
+                  command=lambda:nb.select(tab_pages[target])).pack(side='right')
+    return line
+
+def dashboard_table(parent,cols,widths,height):
+    wrap=tk.Frame(parent,bg=WHITE)
+    wrap.pack(fill='both',expand=True,padx=12,pady=(0,10))
+    tree=ttk.Treeview(wrap,columns=cols,show='headings',height=height,selectmode='browse')
+    for i,(col,width) in enumerate(zip(cols,widths)):
+        align='e' if col in ('Total','Paid','Bill balance','Advance','Outstanding','Available') else 'w'
+        tree.column(col,width=width,minwidth=45,anchor=align)
+        tree.heading(col,text=col,anchor=align)
+    scroll=ttk.Scrollbar(wrap,orient='vertical',command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    tree.pack(side='left',fill='both',expand=True)
+    scroll.pack(side='right',fill='y')
+    tree.tag_configure('alt',background='#F6F9F8')
+    return tree
+
+def overview_label(title):
+    tk.Label(dashboard,text=title,fg=MUTED,bg=BG,font=(FONT,9,'bold')).pack(anchor='w',padx=12,pady=(8,7))
+
+overview_label('ACCOUNT OVERVIEW   /   ALL TIME')
+cards=tk.Frame(dashboard,bg=BG)
+cards.pack(fill='x',padx=6)
 metric_labels={}
-for idx,(key,title) in enumerate([('sales','TOTAL SALES'),('received','PAYMENTS RECEIVED'),('due','OUTSTANDING BALANCE'),('extra','EXTRA AMOUNT PAID')]):
-    card=tk.Frame(cards,bg='white',highlightbackground='#DFE9E2',highlightthickness=1,padx=16,pady=17)
+for idx,(key,title,glyph,color) in enumerate([
+    ('sales','Total sales','Daily & Customer Sales',GREEN),
+    ('received','Payments received','Payments & History','#1E5D9B'),
+    ('due','Outstanding','due','#AC551E'),
+    ('extra','Customer advances','extra','#6B519A')]):
+    card=panel(cards,padx=13,pady=12)
     card.grid(row=0,column=idx,sticky='nsew',padx=5)
-    cards.grid_columnconfigure(idx,weight=1)
-    tk.Label(card,text=title,bg='white',fg='#62766B',font=('Segoe UI',9,'bold')).pack(anchor='w')
-    v=tk.Label(card,text='—',bg='white',fg=GREEN,font=('Segoe UI',21,'bold'))
-    v.pack(anchor='w',pady=(9,0));metric_labels[key]=v
-stock_frame=ttk.LabelFrame(dashboard,text='Product-wise Available Stock (15 Items Including Packing Bag)',padding=8)
-stock_frame.pack(fill='x',padx=20,pady=5)
-stock_labels={}
-for ix,(pname,unit) in enumerate(list(PRODUCT_CATALOG)+[('Packing Bag','Nos')]):
-    cell=ttk.Frame(stock_frame,padding=5);cell.grid(row=ix//4,column=ix%4,sticky='ew',padx=4,pady=3)
-    stock_frame.columnconfigure(ix%4,weight=1)
-    ttk.Label(cell,text=pname,font=('Segoe UI',9,'bold')).pack(anchor='w')
-    value=ttk.Label(cell,text='0 '+unit,font=('Segoe UI',13,'bold'),foreground=GREEN)
-    value.pack(anchor='w');stock_labels[pname]=value
-# V41: Customer advances must never be combined into a spendable balance.
-# Display the available credit for each customer independently.
-advance_frame=ttk.LabelFrame(dashboard,text='Customer-wise Available Advance (separate for every customer)',padding=8)
-advance_frame.pack(fill='x',padx=20,pady=8)
-advance_tree=ttk.Treeview(advance_frame,columns=('Customer','Phone','Available Advance'),show='headings',height=5)
-for col,width in [('Customer',290),('Phone',190),('Available Advance',220)]:
-    advance_tree.heading(col,text=col)
-    advance_tree.column(col,width=width,anchor='e' if col=='Available Advance' else 'w')
-advance_tree.pack(side='left',fill='x',expand=True)
-advance_scroll=ttk.Scrollbar(advance_frame,orient='vertical',command=advance_tree.yview)
-advance_scroll.pack(side='right',fill='y')
-advance_tree.configure(yscrollcommand=advance_scroll.set)
-pending_frame=ttk.LabelFrame(dashboard,text='Customer-wise Pending Amount',padding=8)
-pending_frame.pack(fill='x',padx=20,pady=5)
-pending_tree=ttk.Treeview(pending_frame,columns=('Customer','Phone','Pending Amount'),show='headings',height=4)
-for _c,_w in [('Customer',270),('Phone',160),('Pending Amount',180)]:
-    pending_tree.heading(_c,text=_c);pending_tree.column(_c,width=_w,anchor='e' if _c=='Pending Amount' else 'w')
-pending_tree.pack(fill='x',expand=True)
-recent_frame=ttk.LabelFrame(dashboard,text='Recent Invoices' ,padding=12);recent_frame.pack(fill='both',expand=True,padx=20,pady=16)
-recent_tree=ttk.Treeview(recent_frame,columns=('Invoice','Date','Customer','Total','Paid','Balance'),show='headings',height=9)
-for c in ('Invoice','Date','Customer','Total','Paid','Balance'):
-    recent_tree.heading(c,text=c);recent_tree.column(c,width=155,anchor='w')
-recent_tree.pack(fill='both',expand=True)
-ttk.Button(recent_frame,text='Move Selected Invoice to Recycle Bin',command=lambda:delete_dashboard_invoice()).pack(anchor='e',pady=5)
+    cards.grid_columnconfigure(idx,weight=1,uniform='metrics')
+    label=tk.Label(card,text='  '+title,bg=WHITE,fg=MUTED,font=(FONT,9,'bold'),compound='left')
+    label.glyph=icon(glyph,color,19)
+    label.configure(image=label.glyph)
+    label.pack(anchor='w')
+    value=tk.Label(card,bg=WHITE,fg=color,font=(FONT,18,'bold'))
+    value.pack(anchor='w',pady=(6,0))
+    metric_labels[key]=value
+
+insights=tk.Frame(dashboard,bg=BG)
+insights.pack(fill='x',padx=6,pady=(12,0))
+insights.columnconfigure(0,weight=3,uniform='insights')
+insights.columnconfigure(1,weight=2,uniform='insights')
+chart_panel=panel(insights)
+chart_panel.grid(row=0,column=0,sticky='nsew',padx=5)
+panel_title(chart_panel,'Sales · Last 7 days','Sales reports  ›','Daily & Customer Sales')
+sales_chart=SalesChart(chart_panel)
+sales_chart.pack(fill='both',expand=True,padx=10)
+today_panel=panel(insights)
+today_panel.grid(row=0,column=1,sticky='nsew',padx=5)
+panel_title(today_panel,'Today','View history  ›','Payments & History')
+today_values=[]
+for title in ('Invoices','Sales','Collected','Purchases','Expenses'):
+    row=tk.Frame(today_panel,bg=WHITE)
+    row.pack(fill='x',padx=16,expand=True)
+    tk.Label(row,text=title,fg=MUTED,font=(FONT,10),bg=WHITE).pack(side='left')
+    value=tk.Label(row,fg=INK,bg=WHITE,font=(FONT,10,'bold'))
+    value.pack(side='right')
+    today_values.append(value)
+tk.Frame(today_panel,height=8,bg=WHITE).pack()
+recent_frame=panel(dashboard)
+recent_frame.pack(fill='x',padx=11,pady=12)
+panel_title(recent_frame,'Recent invoices','All invoices  ›','Payments & History')
+recent_tree=dashboard_table(recent_frame,('Invoice','Date','Customer','Total','Paid','Bill balance'),(165,96,190,109,109,109),5)
+recent_tree.bind('<Double-1>',lambda event:dashboard_invoice())
+recent_empty=tk.Label(recent_tree,text='Your first saved invoice will appear here.',fg=MUTED,bg=WHITE,font=(FONT,10))
+recent_actions=tk.Frame(recent_frame,bg=WHITE)
+recent_actions.pack(fill='x',padx=12,pady=(0,12))
+ttk.Button(recent_actions,text='Open invoice',command=lambda:dashboard_invoice()).pack(side='left')
+ttk.Button(recent_actions,text='Move to recycle bin',style='Danger.TButton',command=lambda:delete_dashboard_invoice()).pack(side='right')
+def dashboard_invoice():
+    selected=recent_tree.selection()
+    if not selected:return messagebox.showinfo('Open invoice','Select an invoice first.')
+    open_old_bill_pdf(int(selected[0]))
+accounts=tk.Frame(dashboard,bg=BG)
+accounts.pack(fill='x',padx=6)
+for i in range(2):accounts.columnconfigure(i,weight=1,uniform='accounts')
+pending_frame=panel(accounts);pending_frame.grid(row=0,column=0,sticky='nsew',padx=5)
+panel_title(pending_frame,'Customer dues','Ledger  ›','Customer Ledger')
+pending_tree=dashboard_table(pending_frame,('Customer','Phone','Outstanding'),(145,108,118),4)
+advance_frame=panel(accounts);advance_frame.grid(row=0,column=1,sticky='nsew',padx=5)
+panel_title(advance_frame,'Customer advances','Ledger  ›','Customer Ledger')
+advance_tree=dashboard_table(advance_frame,('Customer','Phone','Advance'),(145,108,118),4)
+stock_frame=panel(dashboard)
+stock_frame.pack(fill='x',padx=11,pady=12)
+panel_title(stock_frame,'Available stock','Manage stock  ›','Products & Stock')
+dashboard_stock=dashboard_table(stock_frame,('Product','Unit','Available'),(380,140,190),7)
+
+def balance_totals():
+    balances=customer_account_totals()
+    walkin=con.execute('SELECT COALESCE(SUM(total-paid),0) FROM invoices WHERE customer_id IS NULL').fetchone()[0]
+    due=sum(max(0,round(row[-1],2)) for row in balances)+max(0,walkin)
+    advance=sum(max(0,-round(row[-1],2)) for row in balances)
+    return balances,due,advance
+
 def refresh_dashboard():
     sales,received=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0) FROM invoices').fetchone()
-    extra=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
-    received+=extra
-    # Calculate outstanding and credit PER CUSTOMER before aggregating summaries.
-    # An advance from Customer A cannot cancel Customer B's unpaid invoices.
-    customer_balances=rows('''SELECT c.name,COALESCE(c.phone,''),
-        COALESCE((SELECT SUM(i.total-i.paid) FROM invoices i WHERE i.customer_id=c.id),0)
-        - COALESCE((SELECT SUM(cp.amount) FROM customer_payments cp WHERE cp.customer_id=c.id),0)
-        + COALESCE((SELECT amount FROM customer_opening_balances WHERE customer_id=c.id),0) AS balance
-        FROM customers c ORDER BY c.name COLLATE NOCASE''')
-    due_total=sum(max(0,float(balance)) for _,_,balance in customer_balances)
-    advance_total=sum(max(0,-float(balance)) for _,_,balance in customer_balances)
-    # Walk-in invoices cannot be assigned another customer's advance.
-    walkin_due=con.execute('SELECT COALESCE(SUM(total-paid),0) FROM invoices WHERE customer_id IS NULL').fetchone()[0]
-    due_total+=max(0,float(walkin_due))
-    for k,val in [('sales',money(sales)),('received',money(received)),('due',money(due_total)),('extra',money(advance_total))]:metric_labels[k].configure(text=val)
-    pending_tree.delete(*pending_tree.get_children())
-    advance_tree.delete(*advance_tree.get_children())
-    for name,phone,balance in customer_balances:
-        credit=round(max(0,-float(balance)),2)
-        if balance>0.001:pending_tree.insert('','end',values=(name,phone,money(balance)))
-        if credit>0.001:
-            advance_tree.insert('','end',values=(name,phone,money(credit)))
-    for name,unit,quantity in rows('SELECT name,unit,stock FROM products'):
-        if name in stock_labels:stock_labels[name].configure(text=f'{quantity:,.2f} {unit}')
+    received+=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
+    balances,due,advance=balance_totals()
+    for key,val in [('sales',sales),('received',received),('due',due),('extra',advance)]:
+        metric_labels[key].configure(text=money(val),font=(FONT,18 if len(money(val))<13 else 13,'bold'))
+    fill(pending_tree,[(name,phone,money(balance)) for name,phone,_,_,balance in balances if round(balance,2)>0])
+    fill(advance_tree,[(name,phone,money(-balance)) for name,phone,_,_,balance in reversed(balances) if round(balance,2)<0])
+    fill(dashboard_stock,[(n,u,f'{q:,.4f}'.rstrip('0').rstrip('.')) for n,u,q in rows(
+        'SELECT name,unit,stock FROM products WHERE active=1 OR stock<>0 ORDER BY id')])
     recent_tree.delete(*recent_tree.get_children())
-    for number,created,name,total,paid in rows('SELECT i.number,i.created,COALESCE(c.name,"Walk-in Customer"),i.total,i.paid FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id ORDER BY i.id DESC LIMIT 20'):
-        recent_tree.insert('', 'end',values=(number,created[:10],name,money(total),money(paid),money(total-paid)))
+    for i,(iid,number,created,name,total,paid) in enumerate(rows('''SELECT i.id,i.number,i.created,
+            COALESCE(c.name,"Walk-in Customer"),i.total,i.paid FROM invoices i
+            LEFT JOIN customers c ON c.id=i.customer_id ORDER BY i.created DESC,i.id DESC LIMIT 20''')):
+        recent_tree.insert('', 'end',iid=str(iid),tags=('alt',) if i%2 else (),
+                           values=(number,created[:10],name,money(total),money(paid),money(total-paid)))
+    if recent_tree.get_children():recent_empty.place_forget()
+    else:recent_empty.place(relx=.5,rely=.55,anchor='center')
+    days=[datetime.now().date()-timedelta(days=i) for i in range(6,-1,-1)]
+    series={d:(n,v) for d,n,v in rows('''SELECT substr(created,1,10),COUNT(*),SUM(total)
+        FROM invoices WHERE created>=? GROUP BY substr(created,1,10)''',(days[0].isoformat(),))}
+    sales_chart.update_days([(d.strftime('%d %b'),series.get(d.isoformat(),(0,0))[1]) for d in days])
+    day=days[-1].isoformat()
+    daily=daily_closing_totals(day)
+    totals=[daily['Bills']]+[money(daily[key]) for key in ('Sales','Total collection','Purchases','Expenses')]
+    for label,value in zip(today_values,totals):label.configure(text=value)
+
 # Detailed daily and customer sales report. Dates use the saved invoice timestamp.
 report_tab=tabs['Daily & Customer Sales']
 filters=ttk.LabelFrame(report_tab,text='Filter invoices by date and customer',padding=8)
 filters.pack(fill='x',padx=8,pady=8)
-ttk.Label(filters,text='From (YYYY-MM-DD)').grid(row=0,column=0,padx=4)
+ttk.Label(filters,text='From YYYY-MM-DD').grid(row=0,column=0,padx=4)
 from_date=ttk.Entry(filters,width=14);from_date.grid(row=0,column=1,padx=4)
-ttk.Label(filters,text='To (YYYY-MM-DD)').grid(row=0,column=2,padx=4)
+ttk.Label(filters,text='To YYYY-MM-DD').grid(row=0,column=2,padx=4)
 to_date=ttk.Entry(filters,width=14);to_date.grid(row=0,column=3,padx=4)
 ttk.Label(filters,text='Customer').grid(row=0,column=4,padx=4)
 sales_customer=ttk.Combobox(filters,state='readonly',width=27);sales_customer.grid(row=0,column=5,padx=4)
@@ -477,13 +676,11 @@ def report_open_pdf():
 def report_share():
     iid=report_invoice_id()
     if iid:share_invoice_whatsapp(iid)
-ttk.Button(filters,text='Apply Filter',command=refresh_sales_report).grid(row=0,column=6,padx=8)
-ttk.Button(filters,text='Clear',command=lambda:(from_date.delete(0,'end'),to_date.delete(0,'end'),sales_customer.set('All Customers'),refresh_sales_report())).grid(row=0,column=7)
+ttk.Button(filters,text='Apply Filter',command=refresh_sales_report).grid(row=1,column=0,padx=8,pady=4)
+ttk.Button(filters,text='Clear',command=lambda:(from_date.delete(0,'end'),to_date.delete(0,'end'),sales_customer.set('All Customers'),refresh_sales_report())).grid(row=1,column=1)
 actions=ttk.Frame(report_tab);actions.pack(fill='x',padx=8,pady=4)
 ttk.Button(actions,text='Open Selected PDF',command=report_open_pdf).pack(side='left',padx=5)
 ttk.Button(actions,text='Share Colour Image via WhatsApp',command=report_share).pack(side='left',padx=5)
-nb.bind('<<NotebookTabChanged>>',lambda event: (refresh_dashboard() if nb.tab(nb.select(),'text')=='Dashboard' else (refresh_sales_customers(),refresh_sales_report()) if nb.tab(nb.select(),'text')=='Daily & Customer Sales' else None))
-
 # Customer account ledger: payments are customer-level, never tied to a particular invoice.
 # This allows weekly/monthly settlement and preserves individual invoice history.
 ledger_tab=tabs['Customer Ledger']
@@ -506,7 +703,7 @@ ledger_tree=table(ledger_tab,('Date & Time','Type','Reference','Debit (Sales)','
 def refresh_ledger_customers():
     opts=[f'{i} | {name}' for i,name in rows('SELECT id,name FROM customers ORDER BY name')]
     old=ledger_customer.get();ledger_customer['values']=opts
-    if opts:ledger_customer.set(old if old in opts else opts[0])
+    ledger_customer.set(old if old in opts else (opts[0] if opts else ''))
 
 def ledger_dates():
     from datetime import timedelta
@@ -523,7 +720,10 @@ def ledger_dates():
 def refresh_ledger():
     try:
         cid=combo_id(ledger_customer.get())
-        if cid is None:return
+        if cid is None:
+            fill(ledger_tree,[])
+            ledger_summary.config(text='Select a customer to view their account')
+            return
         start,end=ledger_dates()
         # All invoice payments (at billing or later) are represented as separate credits.
         # The invoices.paid field is only a cached total; do not sum it as another credit.
@@ -546,6 +746,7 @@ def refresh_ledger():
             shown.append((dt.replace('T',' '),kind,ref,money(debit) if debit else '',money(credit) if credit else '',money(current)))
         fill(ledger_tree,shown)
         ledger_summary.config(text=f'Opening: {money(opening)}   |   Purchases: {money(sales)}   |   Payments: {money(received)}   |   Closing Balance: {money(current)}')
+        return True
     except (ValueError,TypeError) as ex:messagebox.showerror('Ledger date error',str(ex))
 
 ttk.Button(ledger_top,text='View Statement',command=refresh_ledger).grid(row=0,column=4,padx=8)
@@ -560,7 +761,7 @@ ttk.Label(ledger_pay,text='Reference (optional)').grid(row=0,column=4,padx=5)
 ledger_reference=ttk.Entry(ledger_pay,width=20);ledger_reference.grid(row=0,column=5,padx=5)
 def save_account_payment():
     try:
-        cid=combo_id(ledger_customer.get());amount=num(ledger_amount.get())
+        cid=combo_id(ledger_customer.get());amount=currency(ledger_amount.get())
         if cid is None or amount<=0:raise ValueError('Choose customer and enter a positive payment')
         due=customer_balance(cid)
         # Advance receipts are allowed: a negative customer balance represents available credit.
@@ -568,7 +769,7 @@ def save_account_payment():
         with con:con.execute('INSERT INTO customer_payments(customer_id,created,amount,method,reference) VALUES(?,?,?,?,?)',(cid,datetime.now().isoformat(timespec='seconds'),amount,ledger_method.get(),ledger_reference.get().strip()))
         ledger_amount.delete(0,'end');ledger_reference.delete(0,'end')
         refresh_ledger();refresh_account_payment_history();refresh_dashboard();messagebox.showinfo('Saved','Payment recorded in customer account')
-    except ValueError as ex:messagebox.showerror('Payment error',str(ex))
+    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Payment error',str(ex))
 ttk.Button(ledger_pay,text='Save Customer Payment',command=save_account_payment).grid(row=0,column=6,padx=10)
 
 # V40: Account payments are separate; invoice-linked advances are reversed
@@ -594,8 +795,11 @@ def delete_selected_account_payment():
     if not rec:return messagebox.showerror('Not found','Payment already deleted.')
     cid,amount,created,ref=rec
     if cid!=combo_id(ledger_customer.get()):return messagebox.showerror('Customer changed','Refresh the history and select the payment again.')
-    if not messagebox.askyesno('Confirm payment deletion',f'Delete this customer account payment?\n\nAmount: {money(amount)}\nDate: {created}\nReference: {ref}\n\nThis changes the customer balance and dashboard. It does NOT delete an invoice.\n\nBack up your database before deleting financial records.'):
+    if not messagebox.askyesno('Confirm payment deletion',f'Delete this customer account payment?\n\nAmount: {money(amount)}\nDate: {created}\nReference: {ref}\n\nThis changes the customer balance and dashboard. It does NOT delete an invoice.\n\nAn automatic backup will be created first.'):
         return
+    try:automatic_backup(force=True)
+    except (OSError,RuntimeError,ValueError,sqlite3.Error) as ex:
+        return messagebox.showerror('Payment retained',f'Backup failed. {ex}')
     with con:
         con.execute('DELETE FROM customer_payments WHERE id=? AND customer_id=?',(pid,cid))
     refresh_account_payment_history();refresh_ledger();refresh_dashboard()
@@ -625,9 +829,7 @@ def reconcile_orphan_invoice_advances():
     try:
         backup=DATA/('billing_before_advance_reconcile_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'.db')
         # SQLite online backup is consistent even when the application has an open connection.
-        dest=sqlite3.connect(backup)
-        try:con.backup(dest)
-        finally:dest.close()
+        verified_backup(backup)
         with con:
             con.executemany('DELETE FROM customer_payments WHERE id=?',[(r[0],) for r in candidates])
         refresh_all()
@@ -639,17 +841,18 @@ def reconcile_orphan_invoice_advances():
 ttk.Button(account_history_frame,text='FIX OLD DELETED-BILL ADVANCES (REVIEW + BACKUP)',
            command=reconcile_orphan_invoice_advances).pack(anchor='e',pady=5)
 
-ledger_customer.bind('<<ComboboxSelected>>',lambda event:refresh_account_payment_history(),add='+')
+ledger_customer.bind('<<ComboboxSelected>>',lambda event:(refresh_ledger(),refresh_account_payment_history()),add='+')
 
 def export_ledger_csv():
     if not ledger_customer.get():return
+    if not refresh_ledger():return
     path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV files','*.csv')],initialfile='Customer_Statement.csv')
     if not path:return
     with open(path,'w',newline='',encoding='utf-8-sig') as f:
         w=csv.writer(f);w.writerow(['Customer',ledger_customer.get()]);w.writerow(['Summary',ledger_summary.cget('text')]);w.writerow(['Date & Time','Type','Reference','Debit (Sales)','Credit (Payment)','Running Balance'])
         for item in ledger_tree.get_children():w.writerow(ledger_tree.item(item)['values'])
     messagebox.showinfo('Exported','Customer statement saved')
-ttk.Button(ledger_pay,text='Export Statement CSV',command=export_ledger_csv).grid(row=0,column=7,padx=5)
+ttk.Button(ledger_pay,text='Export statement CSV',command=export_ledger_csv).grid(row=1,column=5,columnspan=2,padx=5)
 
 def save_statement_pdf():
     try:
@@ -688,7 +891,7 @@ def share_statement_whatsapp():
     digits=re.sub(r'\D','',phone)
     if len(digits)==10:digits='91'+digits
     if not 11<=len(digits)<=15:return messagebox.showwarning('Mobile number','Enter a valid customer mobile number in Customers')
-    refresh_ledger()
+    if not refresh_ledger():return
     start,end=ledger_dates()
     msg=f'AS COCONUT TRADERS\nCustomer: {name}\nAccount period: {start} to {end}\n{ledger_summary.cget("text")}\nThank you.'
     webbrowser.open(f'https://wa.me/{digits}?text={quote(msg)}')
@@ -752,9 +955,10 @@ def delete_customer():
     linked=con.execute('SELECT COUNT(*) FROM invoices WHERE customer_id=?',(cid,)).fetchone()[0]
     payments=con.execute('SELECT COUNT(*) FROM customer_payments WHERE customer_id=?',(cid,)).fetchone()[0]
     # Do not destroy customers linked to recycled bills: their archived payloads may need restoration.
-    archived=con.execute('SELECT COUNT(*) FROM deleted_invoices WHERE customer_name=?',(r[0],)).fetchone()[0]
-    if linked or payments or archived:
-        return messagebox.showwarning('Customer has history',f'Cannot delete {r[0]}. This customer has invoices, payments, or recycled bills.\n\nUse Edit Customer to correct the name instead. Historical accounting data is protected.')
+    archived=any(json.loads(payload)['invoice'][2]==cid for (payload,) in rows('SELECT payload FROM deleted_invoices'))
+    opening=con.execute('SELECT 1 FROM customer_opening_balances WHERE customer_id=?',(cid,)).fetchone()
+    if linked or payments or archived or opening:
+        return messagebox.showwarning('Customer has history',f'Cannot delete {r[0]}. This customer has an opening balance, invoices, payments or recycled bills.\n\nUse Edit Customer to correct the name instead. Historical accounting data is protected.')
     if not messagebox.askyesno('Delete customer',f'Delete {r[0]} permanently?'):return
     with con:con.execute('DELETE FROM customers WHERE id=?',(cid,))
     for widget in (c_name,c_phone,c_addr,c_gstin):widget.delete(0,'end')
@@ -836,7 +1040,7 @@ def save_opening_balances():
     try:
         backup_dir=DATA/'Backups';backup_dir.mkdir(parents=True,exist_ok=True)
         backup_path=backup_dir/('Before_Opening_Balances_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
-        with sqlite3.connect(str(backup_path)) as backup_db:con.backup(backup_db)
+        verified_backup(backup_path)
         if not backup_path.is_file() or backup_path.stat().st_size==0:raise RuntimeError('Backup failed')
         now=datetime.now().isoformat(timespec='seconds')
         columns={row[1] for row in con.execute('PRAGMA table_info(customer_opening_balances)')}
@@ -913,7 +1117,7 @@ def refresh_products():
     # Show parent and four variants in business order; database IDs are unchanged.
     # The serial number is visual only: actual database IDs are preserved for invoices.
     catalog_names=[name for name,unit in PRODUCT_CATALOG]
-    db_rows=rows("SELECT id,name,unit,ROUND(stock,2),ROUND(cost,2),ROUND(rate,2),hsn,tax,CASE WHEN active=1 THEN 'Active' ELSE 'Inactive' END FROM products")
+    db_rows=rows("SELECT id,name,unit,ROUND(stock,4),ROUND(cost,2),ROUND(rate,2),hsn,tax,CASE WHEN active=1 THEN 'Active' ELSE 'Inactive' END FROM products")
     by_name={str(r[1]).casefold():r for r in db_rows}
     display=[]
     product_display_id_map.clear()
@@ -935,7 +1139,9 @@ def add_product():
         if existing:
             return messagebox.showinfo('Product already exists',
                 f'{name} is already in the product list.\n\nSelect the product row and click Update Selected Product, or Adjust Stock to Entered Qty.\nDo not use Save Product for an existing product.')
-        with con:con.execute('INSERT INTO products(name,unit,stock,cost,rate,hsn,tax) VALUES(?,?,?,?,?,?,?)',(name,p_unit.get().strip() or 'Nos',num(p_stock.get() or '0'),num(p_cost.get() or '0'),num(p_rate.get() or '0'),p_hsn.get().strip(),num(p_tax.get() or '0')))
+        with con:
+            product=con.execute('INSERT INTO products(name,unit,stock,cost,rate,hsn,tax) VALUES(?,?,?,?,?,?,?)',(name,p_unit.get().strip() or 'Nos',num(p_stock.get() or '0'),num(p_cost.get() or '0'),num(p_rate.get() or '0'),p_hsn.get().strip(),num(p_tax.get() or '0')))
+            con.execute("INSERT INTO stock_register_baseline SELECT id,stock,datetime('now','localtime') FROM products WHERE id=?",(product.lastrowid,))
         p_name.set('')
         for e in (p_stock,p_cost,p_rate,p_hsn):e.delete(0,'end')
         refresh_all()
@@ -1043,12 +1249,14 @@ def delete_product():
     if pid is None:return messagebox.showwarning('Select product','Select a product first.')
     r=con.execute('SELECT name,stock FROM products WHERE id=?',(pid,)).fetchone()
     if not r:return
-    for table,col in [('invoice_items','product_id'),('purchases','product_id'),('daily_rates','product_id'),('stock_adjustments','product_id')]:
+    for table,col in [('invoice_items','product_id'),('purchases','product_id'),('daily_rates','product_id'),('stock_adjustments','product_id'),('stock_movement_log','product_id'),('bulk_product_reset_items','product_id')]:
         if con.execute(f'SELECT 1 FROM {table} WHERE {col}=? LIMIT 1',(pid,)).fetchone():
             return messagebox.showwarning('Product has history','Cannot delete a product with sales, purchases, rate history or stock adjustments. Edit it instead.')
     if abs(float(r[1]))>0.000001:return messagebox.showwarning('Stock remaining','Stock must be zero before deleting an unused product.')
     if not messagebox.askyesno('Delete product',f'Permanently delete unused product {r[0]}?'):return
-    with con:con.execute('DELETE FROM products WHERE id=?',(pid,))
+    with con:
+        con.execute('DELETE FROM stock_register_baseline WHERE product_id=?',(pid,))
+        con.execute('DELETE FROM products WHERE id=?',(pid,))
     refresh_all()
 
 product_tree.bind('<<TreeviewSelect>>',load_product_for_edit)
@@ -1067,7 +1275,7 @@ for col,width in [('Date',160),('Product',170),('Old',80),('New',80),('Change',9
     stock_history_tree.heading(col,text=col);stock_history_tree.column(col,width=width)
 stock_history_tree.pack(fill='x')
 def refresh_stock_history():
-    fill(stock_history_tree,rows('SELECT a.created,p.name,ROUND(a.old_stock,2),ROUND(a.new_stock,2),ROUND(a.difference,2),a.reason FROM stock_adjustments a JOIN products p ON p.id=a.product_id ORDER BY a.id DESC LIMIT 100'))
+    fill(stock_history_tree,rows('SELECT a.created,p.name,ROUND(a.old_stock,4),ROUND(a.new_stock,4),ROUND(a.difference,4),a.reason FROM stock_adjustments a JOIN products p ON p.id=a.product_id ORDER BY a.id DESC LIMIT 100'))
 
 def clear_stock_adjustment_history():
     count=con.execute('SELECT COUNT(*) FROM stock_adjustments').fetchone()[0]
@@ -1114,13 +1322,13 @@ def reset_all_stock_and_price():
             'All product stock quantities, costs and selling rates are already zero.')
     if not messagebox.askyesno('RESET ALL STOCK & PRICE',
         f'This will set Stock, Purchase Cost and Selling Rate to ZERO for '
-        f'{len(product_rows)} products ({len(changed)} with nonzero values).\\n\\n'
-        'Historical invoices, purchases, customer balances and payments remain unchanged.\\n'
-        'A stock adjustment and reset audit record will be saved.\\n\\n'
+        f'{len(product_rows)} products ({len(changed)} with nonzero values).\n\n'
+        'Historical invoices, purchases, customer balances and payments remain unchanged.\n'
+        'A stock adjustment and reset audit record will be saved.\n\n'
         'Continue to final confirmation?',icon='warning'):
         return
     typed=simpledialog.askstring('Final reset confirmation',
-        'Type RESET ALL to confirm clearing ALL current stock and prices.\\n'
+        'Type RESET ALL to confirm clearing ALL current stock and prices.\n'
         'This action is not a normal Undo operation.',parent=root)
     if typed!='RESET ALL':
         return messagebox.showinfo('Cancelled','Reset cancelled. No values were changed.')
@@ -1131,8 +1339,7 @@ def reset_all_stock_and_price():
         backup_path=backup_dir/('Before_All_Stock_Price_Reset_'+
             datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
         # SQLite online backup includes the complete current database.
-        with sqlite3.connect(str(backup_path)) as backup_con:
-            con.backup(backup_con)
+        verified_backup(backup_path)
         if not backup_path.is_file() or backup_path.stat().st_size==0:
             raise RuntimeError('Database backup was not created.')
         now=datetime.now().isoformat(timespec='seconds')
@@ -1157,17 +1364,20 @@ def reset_all_stock_and_price():
                         (pid,now,old_stock,0,-old_stock,
                          f'Bulk reset #{reset_id}: RESET ALL STOCK & PRICE'))
                 con.execute('UPDATE products SET stock=0,cost=0,rate=0 WHERE id=?',(pid,))
+            # Movement IDs distinguish real purchases made in the very same
+            # second as a reset, including products that were already zero.
+            con.execute('INSERT INTO stock_reset_cutoffs SELECT ?,COALESCE(MAX(id),0) FROM stock_movement_log',(reset_id,))
         refresh_all()
         refresh_daily_stock_register()
         messagebox.showinfo('Reset completed',
             f'Stock, purchase cost and selling rate reset to 0 for '
-            f'{len(product_rows)} products.\\n\\n'
-            f'Existing invoices, purchases and customer payments were not deleted.\\n'
-            f'Backup: {backup_path}\\n'
+            f'{len(product_rows)} products.\n\n'
+            f'Existing invoices, purchases and customer payments were not deleted.\n'
+            f'Backup: {backup_path}\n'
             f'Audit reset ID: {reset_id}')
     except Exception as exc:
         messagebox.showerror('Reset failed',
-            f'Bulk reset did not complete: {exc}\\n\\n'
+            f'Bulk reset did not complete: {exc}\n\n'
             f'Backup: {backup_path if backup_path else "Not created"}')
 
 reset_all_frame=ttk.Frame(f)
@@ -1205,12 +1415,13 @@ v74_cart_tree.pack(side='left',fill='x',expand=True)
 def v74_refresh_cart():
     v74_cart_tree.delete(*v74_cart_tree.get_children())
     for index,(pid,name,qty,cost) in enumerate(v74_cart):
-        v74_cart_tree.insert('', 'end',iid=str(index),values=(name,qty,cost,money(round(qty*cost,2))))
+        v74_cart_tree.insert('', 'end',iid=str(index),values=(name,qty,cost,money(line_amount(qty,cost))))
 
 def v74_add_line():
     try:
         pid=combo_id(purchase_product.get());qty=num(purchase_qty.get());cost=num(purchase_cost.get())
         if not pid or qty<=0 or cost<0:raise ValueError('Select product, positive quantity and valid cost')
+        line_amount(qty,cost)
         name=con.execute('SELECT name FROM products WHERE id=?',(pid,)).fetchone()[0]
         v74_cart.append((pid,name,qty,cost));v74_refresh_cart()
         purchase_qty.delete(0,'end');purchase_cost.delete(0,'end')
@@ -1224,8 +1435,8 @@ def v74_save_group():
     try:
         name=supplier.get().strip()
         if not name or not v74_cart:raise ValueError('Enter supplier and add at least one product')
-        paid=num(purchase_paid.get() or '0')
-        total=round(sum(round(q*c,2) for _,_,q,c in v74_cart),2)
+        paid=currency(purchase_paid.get() or '0')
+        total=round(sum(line_amount(q,c) for _,_,q,c in v74_cart),2)
         if paid<0 or paid>total:raise ValueError('Initial payment must be between zero and purchase total')
         if not messagebox.askyesno('Confirm Purchase',f'Supplier: {name}\nProducts: {len(v74_cart)}\nTotal: {money(total)}\nPaid: {money(paid)}\nSave as ONE grouped purchase?',parent=root):return
         backup=v66_backup()
@@ -1233,15 +1444,19 @@ def v74_save_group():
         with con:
             cur=con.execute('INSERT INTO purchase_groups(supplier,created,note) VALUES(?,?,?)',(name,timestamp,'V74 multi-product purchase'))
             group_id=cur.lastrowid
-            # Initial payment is stored once on the first line; never repeat per item.
-            for index,(pid,product_name,qty,cost) in enumerate(v74_cart):
-                con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?)',
-                    (timestamp,name,pid,qty,cost,round(qty*cost,2),paid if index==0 else 0,group_id))
-                con.execute('UPDATE products SET stock=stock+?,cost=? WHERE id=?',(qty,cost,pid))
+            # Distribute the single payment without overpaying an individual line.
+            remaining=round(paid,2)
+            for pid,product_name,qty,cost in v74_cart:
+                amount=line_amount(qty,cost)
+                line_paid=min(remaining,amount)
+                remaining=round(remaining-line_paid,2)
+                line=con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?)',
+                    (timestamp,name,pid,qty,cost,amount,line_paid,group_id))
+                post_purchase_stock(line.lastrowid)
             v66_audit('purchase_group',group_id,'create',None,{'supplier':name,'items':v74_cart,'paid':paid},backup)
         v74_cart.clear();v74_refresh_cart();purchase_paid.delete(0,'end');refresh_all()
         messagebox.showinfo('Saved',f'Purchase #{group_id} saved with {len(con.execute("SELECT id FROM purchases WHERE group_id=?",(group_id,)).fetchall())} items. Backup saved.',parent=root)
-    except (ValueError,TypeError,sqlite3.Error) as exc:messagebox.showerror('Save purchase',str(exc),parent=root)
+    except (ValueError,TypeError,sqlite3.Error,OSError) as exc:messagebox.showerror('Save purchase',str(exc),parent=root)
 
 def v74_refresh_groups():
     v74_group_tree.delete(*v74_group_tree.get_children())
@@ -1272,13 +1487,17 @@ def supplier_purchase_allocations():
     """
     purchases=con.execute('SELECT id,supplier,amount,paid FROM purchases ORDER BY created,id').fetchall()
     later=dict(con.execute('SELECT supplier,COALESCE(SUM(amount),0) FROM supplier_payments GROUP BY supplier').fetchall())
+    # V74 placed the entire group payment on line one. Carry forward the
+    # excess when displaying those historical purchases without rewriting them.
+    for _,name,total,initial in purchases:
+        if initial>total:later[name]=round(later.get(name,0)+initial-total,2)
     allocated={}
     for purchase_id,name,total,initial in purchases:
         due=max(0.0,round(float(total)-float(initial),2))
         remaining=max(0.0,float(later.get(name,0)))
         used=min(due,remaining)
         later[name]=round(remaining-used,2)
-        allocated[purchase_id]=(round(float(initial)+used,2),round(due-used,2))
+        allocated[purchase_id]=(round(min(initial,total)+used,2),round(due-used,2))
     return allocated
 
 def refresh_purchases():
@@ -1291,15 +1510,17 @@ def refresh_purchases():
         purchase_tree.insert('', 'end',iid=str(purchase_id),values=(created,name,product,qty,cost,money(total),money(paid),money(balance)))
 def add_purchase():
     try:
-        pid=combo_id(purchase_product.get());qty=num(purchase_qty.get());cost=num(purchase_cost.get());paid=num(purchase_paid.get() or '0')
-        if not pid or qty<=0:raise ValueError('Choose product and positive quantity')
-        if paid>round(qty*cost,2):raise ValueError('Paid amount cannot exceed purchase total')
+        pid=combo_id(purchase_product.get());qty=num(purchase_qty.get());cost=num(purchase_cost.get());paid=currency(purchase_paid.get() or '0')
+        if not pid or qty<=0:raise ValueError('Choose a product and enter a positive quantity.')
+        amount=line_amount(qty,cost)
+        if paid>amount:raise ValueError('Paid amount cannot exceed purchase total')
         if not supplier.get().strip():raise ValueError('Supplier name is required')
         with con:
-            con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid) VALUES(?,?,?,?,?,?,?)',(datetime.now().isoformat(timespec='seconds'),supplier.get().strip(),pid,qty,cost,round(qty*cost,2),paid))
-            con.execute('UPDATE products SET stock=stock+?,cost=? WHERE id=?',(qty,cost,pid))
+            purchase=con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid) VALUES(?,?,?,?,?,?,?)',(datetime.now().isoformat(timespec='seconds'),supplier.get().strip(),pid,qty,cost,amount,paid))
+            post_purchase_stock(purchase.lastrowid)
+        for field in (purchase_qty,purchase_cost,purchase_paid):field.delete(0,'end')
         refresh_all();messagebox.showinfo('Saved','Purchase saved; stock increased')
-    except ValueError as ex:messagebox.showerror('Error',str(ex))
+    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Purchase error',str(ex))
 ttk.Button(form,text='Save Purchase / Add Stock',command=add_purchase).grid(row=3,column=0,columnspan=4,pady=8)
 
 # Supplier-wise accounts and payments (separate from customer receivables).
@@ -1346,7 +1567,7 @@ def select_supplier(_=None):
 supplier_tree.bind('<<TreeviewSelect>>',select_supplier)
 def save_supplier_payment():
     try:
-        name=supplier_choice.get().strip();amount=num(supplier_payment_amount.get())
+        name=supplier_choice.get().strip();amount=currency(supplier_payment_amount.get())
         if not name or amount<=0:raise ValueError('Select supplier and enter positive payment')
         total=con.execute('SELECT COALESCE(SUM(amount-paid),0) FROM purchases WHERE supplier=?',(name,)).fetchone()[0]
         prior=con.execute('SELECT COALESCE(SUM(amount),0) FROM supplier_payments WHERE supplier=?',(name,)).fetchone()[0]
@@ -1384,7 +1605,7 @@ def v74_merge_selected():
         if len(ids)<2:raise ValueError('Ctrl+Click or Shift+Click at least two purchase rows')
         records=con.execute('SELECT id,created,supplier,group_id,amount,paid FROM purchases WHERE id IN ('+','.join('?'*len(ids))+')',ids).fetchall()
         if len(records)!=len(ids):raise ValueError('One or more purchase rows no longer exist')
-        suppliers={r[2].strip().casefold() for r in records}
+        suppliers={r[2] for r in records}
         if len(suppliers)!=1:raise ValueError('Only purchases from the SAME supplier can be merged')
         # Reject partial selection of an existing group; it would split a purchase unexpectedly.
         for gid in {r[3] for r in records if r[3] is not None}:
@@ -1417,10 +1638,7 @@ def v66_refresh_management():
 def v66_backup():
     folder=DATA/'supplier_edit_backups';folder.mkdir(parents=True,exist_ok=True)
     path=folder/('supplier_before_edit_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
-    target=sqlite3.connect(str(path))
-    try:con.backup(target)
-    finally:target.close()
-    return str(path)
+    return str(verified_backup(path))
 
 def v66_selected(tree):
     selected=tree.selection()
@@ -1447,6 +1665,15 @@ def v66_supplier_due(name,excluding_purchase=None,excluding_payment=None):
     if excluding_payment is not None:q+=' AND id<>?';args.append(excluding_payment)
     return round(due-float(con.execute(q,args).fetchone()[0]),2)
 
+def check_purchase_snapshot(record):
+    # The operator may leave an edit dialog open while another window is
+    # saving a correction. Re-check under the write lock before applying it.
+    con.execute('BEGIN IMMEDIATE')
+    current=con.execute('''SELECT id,created,supplier,product_id,qty,unit_cost,amount,paid,group_id
+        FROM purchases WHERE id=?''',(record[0],)).fetchone()
+    if current!=record:
+        raise ValueError('This purchase changed. Refresh the list before editing it again.')
+
 def v66_purchase_action(action):
     try:
         pid=v66_selected(purchase_manage_tree)
@@ -1465,7 +1692,10 @@ def v66_purchase_action(action):
             if new_name is None:return
             new_name=new_name.strip()
             if not new_name:raise ValueError('Supplier name required')
-            new_total=round(new_qty*new_cost,2)
+            if before[8] is not None and new_name!=name:
+                raise ValueError('A grouped purchase must retain its original supplier.')
+            new_total=line_amount(new_qty,new_cost)
+            new_paid=currency(new_paid)
             if new_paid>new_total+.001:raise ValueError('Paid amount exceeds purchase total')
             after=(pid,before[1],new_name,product_id,new_qty,new_cost,new_total,new_paid)
             if new_name==name:
@@ -1488,22 +1718,23 @@ def v66_purchase_action(action):
         if not messagebox.askyesno('Confirm '+action,'This changes purchase totals and stock. A database backup and audit record will be saved. Continue?',parent=root):return
         backup_path=v66_backup()
         with con:
+            check_purchase_snapshot(before)
             if after:
                 con.execute('UPDATE purchases SET supplier=?,qty=?,unit_cost=?,amount=?,paid=? WHERE id=?',(after[2],after[4],after[5],after[6],after[7],pid))
             else:con.execute('DELETE FROM purchases WHERE id=?',(pid,))
-            con.execute('UPDATE products SET stock=stock+? WHERE id=?',(delta,product_id))
+            revise_purchase_stock(before,after)
             if abs(delta)>0.000001:
                 con.execute('INSERT INTO stock_adjustments(product_id,created,old_stock,new_stock,difference,reason) VALUES(?,?,?,?,?,?)',
                     (product_id,datetime.now().isoformat(timespec='seconds'),stock,stock+delta,delta,'V66 supplier purchase '+action+' #'+str(pid)))
             v66_audit('purchase',pid,action,before,after,backup_path)
         refresh_all();v66_refresh_management()
         messagebox.showinfo('Saved','Purchase '+action+' completed. Backup and audit saved.',parent=root)
-    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Purchase '+action,str(ex),parent=root)
+    except (ValueError,sqlite3.Error,OSError) as ex:messagebox.showerror('Purchase '+action,str(ex),parent=root)
 
 # V67: Double-click a purchase in the main purchase list or management history.
 def v67_edit_purchase(purchase_id):
     try:
-        before=con.execute('SELECT id,created,supplier,product_id,qty,unit_cost,amount,paid FROM purchases WHERE id=?',(purchase_id,)).fetchone()
+        before=con.execute('SELECT id,created,supplier,product_id,qty,unit_cost,amount,paid,group_id FROM purchases WHERE id=?',(purchase_id,)).fetchone()
         if not before:raise ValueError('Purchase record no longer exists')
         dlg=tk.Toplevel(root);dlg.title('Edit Purchase #'+str(purchase_id));dlg.transient(root);dlg.grab_set();dlg.resizable(False,False)
         frame=ttk.Frame(dlg,padding=18);frame.pack(fill='both',expand=True)
@@ -1519,18 +1750,21 @@ def v67_edit_purchase(purchase_id):
         ttk.Label(frame,text='Later supplier payments are preserved.\nStock changes are validated before saving.',foreground='#8B4513').grid(row=6,column=0,columnspan=2,pady=8)
         def save():
             try:
-                new_date=fields['created'].get().strip();datetime.fromisoformat(new_date.replace(' ','T'))
+                new_date=fields['created'].get().strip()
+                parsed=datetime.fromisoformat(new_date)
+                if parsed.date()>datetime.now().date():raise ValueError('A purchase date cannot be in the future.')
+                new_date=parsed.isoformat(timespec='seconds')
                 new_name=fields['supplier'].get().strip()
                 if not new_name:raise ValueError('Supplier name is required')
                 new_product=combo_id(product_cb.get())
                 if not new_product:raise ValueError('Select a product')
-                new_qty=float(fields['qty'].get());new_cost=float(fields['cost'].get());new_paid=float(fields['paid'].get())
-                import math
-                if not all(math.isfinite(v) for v in (new_qty,new_cost,new_paid)):raise ValueError('Invalid number')
-                if new_qty<=0 or new_cost<0 or new_paid<0:raise ValueError('Quantity must be positive; cost and paid cannot be negative')
-                total=round(new_qty*new_cost,2)
+                new_qty=num(fields['qty'].get());new_cost=num(fields['cost'].get());new_paid=currency(fields['paid'].get())
+                if new_qty<=0:raise ValueError('Quantity must be positive')
+                total=line_amount(new_qty,new_cost)
                 if new_paid>total+.001:raise ValueError('Initial payment exceeds purchase total')
                 old_name=before[2]
+                if before[8] is not None and new_name!=old_name:
+                    raise ValueError('A grouped purchase must retain its original supplier.')
                 if old_name==new_name:
                     if v66_supplier_due(old_name,excluding_purchase=purchase_id)+total-new_paid<-.001:
                         raise ValueError('Supplier payments would exceed remaining purchases')
@@ -1551,14 +1785,15 @@ def v67_edit_purchase(purchase_id):
                 if not messagebox.askyesno('Confirm Purchase Update','Update purchase #'+str(purchase_id)+' and linked stock, supplier balance and reports?\nA database backup and audit record will be saved.',parent=dlg):return
                 backup=v66_backup()
                 with con:
+                    check_purchase_snapshot(before)
                     con.execute('UPDATE purchases SET created=?,supplier=?,product_id=?,qty=?,unit_cost=?,amount=?,paid=? WHERE id=?',(*after[1:],purchase_id))
+                    revise_purchase_stock(before,after)
                     for product_id,delta in deltas.items():
                         if abs(delta)<.000001:continue
-                        con.execute('UPDATE products SET stock=stock+? WHERE id=?',(delta,product_id))
                         con.execute('INSERT INTO stock_adjustments(product_id,created,old_stock,new_stock,difference,reason) VALUES(?,?,?,?,?,?)',(product_id,datetime.now().isoformat(timespec='seconds'),stocks[product_id],stocks[product_id]+delta,delta,'V67 edit purchase #'+str(purchase_id)))
                     v66_audit('purchase',purchase_id,'double_click_edit',before,after,backup)
                 dlg.destroy();refresh_all();messagebox.showinfo('Updated','Purchase and linked records updated. Backup and audit saved.',parent=root)
-            except (ValueError,OverflowError,sqlite3.Error) as ex:messagebox.showerror('Cannot Update Purchase',str(ex),parent=dlg)
+            except (ValueError,OverflowError,sqlite3.Error,OSError) as ex:messagebox.showerror('Cannot Update Purchase',str(ex),parent=dlg)
         buttons=ttk.Frame(frame);buttons.grid(row=7,column=0,columnspan=2,pady=10)
         ttk.Button(buttons,text='SAVE & UPDATE ALL',command=save).pack(side='left',padx=8)
         ttk.Button(buttons,text='CANCEL',command=dlg.destroy).pack(side='left',padx=8)
@@ -1568,7 +1803,6 @@ def v67_edit_purchase(purchase_id):
 def v67_main_purchase_double_click(event):
     item=purchase_tree.identify_row(event.y)
     if not item:return
-    values=purchase_tree.item(item,'values')
     # Stable purchase ID is stored as the tree item identifier.
     v67_edit_purchase(int(item))
 
@@ -1587,6 +1821,7 @@ def v66_payment_action(action):
         if action=='edit':
             amount=v66_prompt_number('Edit supplier payment','Payment amount',before[3])
             if amount is None:return
+            amount=currency(amount)
             if amount<=0:raise ValueError('Payment must be positive')
             method=simpledialog.askstring('Edit supplier payment','Payment method (Cash / UPI / Bank Transfer / Card)',initialvalue=before[4],parent=root)
             if method is None:return
@@ -1635,22 +1870,14 @@ bag_cost_mode.set('Total purchase amount')
 ttk.Label(bag_form,text='Cost entered as').grid(row=2,column=0,sticky='w',padx=5,pady=5)
 bag_cost_mode.grid(row=2,column=1,sticky='ew',padx=5,pady=5)
 bag_purchase_paid=entry(bag_form,'Paid now',1,1)
-# Rev-1: link bag stock movements to the exact purchase/void transaction.
-# Do not infer reversals from equal quantities: independent trades can match.
-con.execute("""CREATE TABLE IF NOT EXISTS rev1_bag_stock_links(
- purchase_id INTEGER PRIMARY KEY, movement_id INTEGER NOT NULL UNIQUE)""")
-con.execute("""CREATE TABLE IF NOT EXISTS rev1_voided_stock_movements(
- movement_id INTEGER PRIMARY KEY, archive_id INTEGER NOT NULL)""")
-con.commit()
-
 def save_bag_purchase():
     try:
         name=bag_supplier.get().strip()
         qty=num(bag_purchase_qty.get())
         cost=num(bag_purchase_cost.get())
-        paid=num(bag_purchase_paid.get() or '0')
+        paid=currency(bag_purchase_paid.get() or '0')
         if not name or qty<=0 or qty!=int(qty):raise ValueError('Enter supplier and positive whole-number bag quantity')
-        amount=round(qty*cost,2) if bag_cost_mode.get()=='Cost per bag' else round(cost,2)
+        amount=line_amount(qty,cost) if bag_cost_mode.get()=='Cost per bag' else currency(cost)
         unit_cost=round(amount/qty,6)
         if paid>amount:raise ValueError('Paid now cannot exceed purchase total')
         bag=con.execute("SELECT id FROM products WHERE name='Packing Bag'").fetchone()
@@ -1662,11 +1889,7 @@ def save_bag_purchase():
         with con:
             cur=con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid) VALUES(?,?,?,?,?,?,?)',
                 (datetime.now().isoformat(timespec='seconds'),name,bag[0],qty,unit_cost,amount,paid))
-            purchase_id=cur.lastrowid
-            con.execute('UPDATE products SET stock=stock+?,cost=? WHERE id=?',(qty,unit_cost,bag[0]))
-            movement=con.execute('SELECT MAX(id) FROM stock_movement_log WHERE product_id=?',(bag[0],)).fetchone()[0]
-            if movement is not None:
-                con.execute('INSERT INTO rev1_bag_stock_links(purchase_id,movement_id) VALUES(?,?)',(purchase_id,movement))
+            post_purchase_stock(cur.lastrowid)
         for e in (bag_purchase_qty,bag_purchase_cost,bag_purchase_paid):e.delete(0,'end')
         refresh_all()
         messagebox.showinfo('Saved',f'{int(qty)} packing bags added to stock. Supplier balance updated.')
@@ -1687,7 +1910,7 @@ bag_pay_method.grid(row=1,column=1,padx=5)
 def save_bag_supplier_payment():
     try:
         name=bag_supplier_choice.get().strip()
-        amount=num(bag_pay_amount.get())
+        amount=currency(bag_pay_amount.get())
         if not name or amount<=0:raise ValueError('Choose supplier and enter positive payment')
         # Shared supplier account: payments are supplier-wide, never counted twice.
         due=con.execute('SELECT COALESCE(SUM(amount-paid),0) FROM purchases WHERE supplier=?',(name,)).fetchone()[0]
@@ -1767,17 +1990,13 @@ def delete_selected_bag_purchase():
             return
         v66_backup()  # Consistent snapshot before any stock/purchase deletion.
         with con:
-            archive_id=con.execute('INSERT INTO bag_history_archive(kind,source_id,deleted_at,payload) VALUES(?,?,?,?)',('purchase',pid,datetime.now().isoformat(timespec='seconds'),json.dumps(record))).lastrowid
-            original=con.execute('SELECT movement_id FROM rev1_bag_stock_links WHERE purchase_id=?',(pid,)).fetchone()
+            check_purchase_snapshot(record)
+            con.execute('INSERT INTO bag_history_archive(kind,source_id,deleted_at,payload) VALUES(?,?,?,?)',('purchase',pid,datetime.now().isoformat(timespec='seconds'),json.dumps(record)))
             con.execute('DELETE FROM purchases WHERE id=?',(pid,))
-            con.execute('UPDATE products SET stock=stock-? WHERE id=?',(qty,bid))
-            reversal=con.execute('SELECT MAX(id) FROM stock_movement_log WHERE product_id=?',(bid,)).fetchone()[0]
-            if original and reversal is not None:
-                con.executemany('INSERT OR IGNORE INTO rev1_voided_stock_movements(movement_id,archive_id) VALUES(?,?)',[(original[0],archive_id),(reversal,archive_id)])
-            con.execute('DELETE FROM rev1_bag_stock_links WHERE purchase_id=?',(pid,))
+            revise_purchase_stock(record)
         refresh_all()
         messagebox.showinfo('Archived','Purchase deleted and archived. Use Restore Last Deleted Bag Entry to undo.')
-    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Delete purchase',str(ex))
+    except (ValueError,sqlite3.Error,OSError) as ex:messagebox.showerror('Delete purchase',str(ex))
 
 def restore_last_bag_entry():
     import json
@@ -1798,6 +2017,8 @@ def restore_last_bag_entry():
             raise ValueError('Original product no longer exists. Restore stopped; archived record remains safe.')
         v66_backup()
         with con:
+            if not con.execute('UPDATE bag_history_archive SET restored=1 WHERE id=? AND restored=0',(aid,)).rowcount:
+                raise ValueError('The selected entry was already restored.')
             if kind=='purchase':
                 # Older archive entries have 8 fields; V76 archives also retain group_id.
                 purchase_data = list(data[:8])
@@ -1805,23 +2026,18 @@ def restore_last_bag_entry():
                 if original_group_id is not None and not con.execute('SELECT 1 FROM purchase_groups WHERE id=?',(original_group_id,)).fetchone():
                     original_group_id = None
                 if id_collision:
-                    con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?)',(*purchase_data[1:],original_group_id))
+                    restored=con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?)',(*purchase_data[1:],original_group_id))
                 else:
-                    con.execute('INSERT INTO purchases(id,created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?,?)',(*purchase_data,original_group_id))
-                con.execute('UPDATE products SET stock=stock+? WHERE id=?',(data[4],data[3]))
-                restored_purchase_id=con.execute('SELECT MAX(id) FROM purchases WHERE product_id=?',(data[3],)).fetchone()[0] if id_collision else source_id
-                restored_movement=con.execute('SELECT MAX(id) FROM stock_movement_log WHERE product_id=?',(data[3],)).fetchone()[0]
-                if restored_movement is not None:
-                    con.execute('INSERT OR REPLACE INTO rev1_bag_stock_links(purchase_id,movement_id) VALUES(?,?)',(restored_purchase_id,restored_movement))
+                    restored=con.execute('INSERT INTO purchases(id,created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?,?)',(*purchase_data,original_group_id))
+                post_stock('purchase',restored.lastrowid,data[3],data[4],data[1])
             else:
                 if id_collision:
                     con.execute('INSERT INTO supplier_payments(supplier,created,amount,method,reference) VALUES(?,?,?,?,?)',data[1:])
                 else:
                     con.execute('INSERT INTO supplier_payments(id,supplier,created,amount,method,reference) VALUES(?,?,?,?,?,?)',data)
-            con.execute('UPDATE bag_history_archive SET restored=1 WHERE id=?',(aid,))
         refresh_all()
         messagebox.showinfo('Restored','Archived entry restored. Stock and supplier balances refreshed.' + (' A new transaction ID was assigned because the original ID was already in use.' if id_collision else ''))
-    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Restore safely stopped',str(ex))
+    except (ValueError,sqlite3.Error,OSError) as ex:messagebox.showerror('Restore safely stopped',str(ex))
 
 def delete_selected_bag_supplier_payment():
     import json
@@ -1914,52 +2130,25 @@ stock_day_note=ttk.Label(stock_day_tab,text='',foreground=GREEN)
 stock_day_note.pack(anchor='w',padx=12,pady=4)
 
 def stock_register_rows(day):
-    # V58: A completed RESET ALL STOCK & PRICE starts a new stock ledger epoch.
-    # Keep historical stock movements intact for auditing and historical date views.
-    # Current and future register balances exclude all pre-reset movements.
+    # Opening and same-day turnover must use the same effective ledger.
+    # Posting dates follow original bills, including later restores and edits.
     result=[]
-    for pid,name,unit in con.execute('SELECT id,name,unit FROM products ORDER BY id').fetchall():
+    for pid,name,unit,initial in rows('''SELECT p.id,p.name,p.unit,b.initial_qty
+            FROM products p JOIN stock_register_baseline b ON b.product_id=p.id
+            WHERE substr(b.started,1,10)<=? ORDER BY p.id''',(day,)):
         if name not in dict(PRODUCT_CATALOG) and name!='Packing Bag':continue
-        baseline=con.execute(
-            'SELECT initial_qty,substr(started,1,10) FROM stock_register_baseline WHERE product_id=?',
-            (pid,)).fetchone()
-        if not baseline:continue
-        initial,started=baseline
-        if day<started:continue
-        # The most recent reset on/before this day is the stock baseline boundary.
-        reset=con.execute('''SELECT r.created FROM bulk_product_resets r
-            JOIN bulk_product_reset_items i ON i.reset_id=r.id
-            WHERE i.product_id=? AND substr(r.created,1,10)<=?
-            ORDER BY r.created DESC,r.id DESC LIMIT 1''',(pid,day)).fetchone()
-        if reset:
-            cutoff=str(reset[0]).replace(' ','T')
-            # A reset sets stock to 0, even if the old stock was already zero.
-            # Use strictly later movements to avoid reapplying the reset itself.
-            opening=con.execute('''SELECT COALESCE(SUM(qty_in-qty_out),0)
-                FROM stock_movement_log WHERE product_id=?
-                AND REPLACE(changed,' ','T')>?
-                AND substr(changed,1,10)<?''',(pid,cutoff,day)).fetchone()[0]
-            # On the reset date show zero opening and only post-reset movements.
-            # For later days, opening is post-reset accumulated movements.
-            inout=con.execute('''SELECT COALESCE(SUM(qty_in),0),COALESCE(SUM(qty_out),0)
-                FROM stock_movement_log WHERE product_id=?
-                AND id NOT IN (SELECT movement_id FROM rev1_voided_stock_movements)
-                AND REPLACE(changed,' ','T')>?
-                AND substr(changed,1,10)=?''',(pid,cutoff,day)).fetchone()
-        else:
-            prior=con.execute('''SELECT COALESCE(SUM(qty_in-qty_out),0)
-                FROM stock_movement_log WHERE product_id=? AND substr(changed,1,10)<?''',
-                (pid,day)).fetchone()[0]
-            opening=float(initial)+float(prior)
-            inout=con.execute('''SELECT COALESCE(SUM(qty_in),0),COALESCE(SUM(qty_out),0)
-                FROM stock_movement_log WHERE product_id=?
-                AND id NOT IN (SELECT movement_id FROM rev1_voided_stock_movements)
-                AND substr(changed,1,10)=?''',
-                (pid,day)).fetchone()
-        stock_in,stock_out=map(float,inout)
-        opening=float(opening)
-        result.append((name,unit,round(opening,3),round(stock_in,3),
-                       round(stock_out,3),round(opening+stock_in-stock_out,3)))
+        cutoff_id,cutoff_time=stock_cutoff(pid,day)
+        if cutoff_time:initial=0
+        prior,stock_in,stock_out=con.execute('''SELECT
+            COALESCE(SUM(CASE WHEN day<? THEN qty_in-qty_out END),0),
+            COALESCE(SUM(CASE WHEN day=? THEN qty_in END),0),
+            COALESCE(SUM(CASE WHEN day=? THEN qty_out END),0)
+            FROM stock_register_movements WHERE product_id=? AND id>COALESCE(?,0)
+              AND (? IS NOT NULL OR REPLACE(changed,' ','T')>?)''',
+            (day,day,day,pid,cutoff_id,cutoff_id,cutoff_time)).fetchone()
+        opening=initial+prior
+        result.append((name,unit,round(opening,4),round(stock_in,4),
+                       round(stock_out,4),round(opening+stock_in-stock_out,4)))
     order={name:i for i,(name,unit) in enumerate(PRODUCT_CATALOG)}
     result.sort(key=lambda r:order.get(r[0],999))
     return result
@@ -1972,7 +2161,9 @@ def refresh_daily_stock_register():
     product=stock_day_product.get()
     data=stock_register_rows(day)
     if product!='All Products':data=[r for r in data if r[0]==product]
-    fill(stock_day_table,[(n,u,f'{o:g}',f'{i:g}',f'{out:g}',f'{c:g}') for n,u,o,i,out,c in data])
+    def quantity_text(value):
+        return f'{value:.4f}'.rstrip('0').rstrip('.')
+    fill(stock_day_table,[(name,unit,*map(quantity_text,amounts)) for name,unit,*amounts in data])
     stock_day_note.config(text=f'{len(data)} product(s) | Date: {day} | Each product keeps its own unit (Kg / Nos / Litre).')
 
 def export_daily_stock_csv():
@@ -1993,60 +2184,134 @@ ttk.Button(stock_day_controls,text='VIEW DAILY STOCK',command=refresh_daily_stoc
 ttk.Button(stock_day_controls,text='EXPORT CSV',command=export_daily_stock_csv).pack(side='left',padx=6)
 
 # Billing
-f=tabs['New Bill'];top=ttk.LabelFrame(f,text='New Sales Invoice',padding=10);top.pack(fill='x',padx=8,pady=8)
-ttk.Label(top,text='Invoice Date / Time:').grid(row=3,column=0,padx=5,pady=5)
-bill_datetime=tk.StringVar(value=datetime.now().strftime('%d-%m-%Y  %I:%M %p'))
-ttk.Label(top,textvariable=bill_datetime,font=('Segoe UI',10,'bold'),foreground=GREEN).grid(row=3,column=1,sticky='w')
-ttk.Label(top,text='(Auto-set when saved)').grid(row=3,column=2,columnspan=2,sticky='w')
-ttk.Label(top,text='Customer').grid(row=0,column=0,padx=5);bill_customer=ttk.Combobox(top,state='readonly',width=35);bill_customer.grid(row=0,column=1,padx=5)
-ttk.Label(top,text='Payment method').grid(row=0,column=2,padx=5);bill_method=ttk.Combobox(top,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=18);bill_method.set('Cash');bill_method.grid(row=0,column=3)
-ttk.Label(top,text='Product').grid(row=1,column=0,pady=8);bill_product=ttk.Combobox(top,state='readonly',width=35);bill_product.grid(row=1,column=1)
-ttk.Label(top,text='Qty').grid(row=1,column=2);bill_qty=ttk.Entry(top,width=14);bill_qty.grid(row=1,column=3)
-bill_rate_label=ttk.Label(top,text='Rate / unit (editable)');bill_rate_label.grid(row=1,column=4);bill_rate=ttk.Entry(top,width=14);bill_rate.grid(row=1,column=5)
-# Separate optional packaging charge; independent of coconut kg price.
-ttk.Label(top,text='Bags (count)').grid(row=2,column=0,pady=8)
-bag_qty=ttk.Entry(top,width=12);bag_qty.insert(0,'0');bag_qty.grid(row=2,column=1,sticky='w',padx=5)
-ttk.Label(top,text='Price / bag (₹)').grid(row=2,column=2)
-bag_rate=ttk.Entry(top,width=14);bag_rate.insert(0,'0');bag_rate.grid(row=2,column=3)
+f=tabs['New Bill']
+top=panel(f,padx=12,pady=9)
+top.pack(fill='x',padx=10,pady=6)
+def bill_label(text,row,col):
+    label=tk.Label(top,text=text,bg=WHITE,fg=MUTED,font=(FONT,9,'bold'))
+    label.grid(row=row,column=col,sticky='w',padx=4,pady=4)
+    return label
+
+def bill_field(widget,row,col,span=1):
+    widget.grid(row=row,column=col,columnspan=span,sticky='ew',padx=5,pady=4)
+    return widget
+
+for col,weight in ((1,4),(3,1),(5,1)):top.columnconfigure(col,weight=weight)
+bill_label('Customer',0,0)
+bill_customer=bill_field(ttk.Combobox(top,state='readonly',width=22),0,1)
+customer_search=tk.StringVar()
+bill_label('Find',0,2)
+bill_search=bill_field(ttk.Entry(top,textvariable=customer_search,width=18),0,3,2)
+bill_field(ttk.Button(top,text='Account payment',style='Soft.TButton',command=lambda:quick_customer_payment()),0,5,2)
+bill_label('Product',1,0)
+bill_product=bill_field(ttk.Combobox(top,state='readonly',width=22),1,1)
+bill_label('Qty',1,2)
+bill_qty=bill_field(ttk.Entry(top,width=8),1,3)
+bill_rate_label=bill_label('Rate / unit',1,4)
+bill_rate=bill_field(ttk.Entry(top,width=9),1,5)
+bill_field(ttk.Button(top,text='+   Add item',command=lambda:add_to_cart()),1,6)
+bill_label('Stock',2,0)
+available_stock=tk.StringVar()
+bill_field(tk.Label(top,textvariable=available_stock,bg=WHITE,fg=GREEN,font=(FONT,9),anchor='w'),2,1)
+bill_label('Bags',2,2)
+bag_qty=bill_field(ttk.Entry(top,width=8),2,3);bag_qty.insert(0,'0')
+bill_label('Rate / bag',2,4)
+bag_rate=bill_field(ttk.Entry(top,width=9),2,5);bag_rate.insert(0,'0')
+bill_field(ttk.Button(top,text='+   Add bags',style='Soft.TButton',command=lambda:add_bags()),2,6)
+bill_datetime=tk.StringVar()
+bill_info=ttk.Frame(f)
+bill_info.pack(fill='x',padx=12,pady=(4,0))
+ttk.Label(bill_info,textvariable=bill_datetime,font=(FONT,9,'bold'),foreground=GREEN).pack(side='left')
+ttk.Label(bill_info,text='Double-click a quantity or rate to edit',foreground=MUTED,font=(FONT,9)).pack(side='left',padx=10)
+ttk.Button(bill_info,text='Clear bill',style='Danger.TButton',command=lambda:clear_cart()).pack(side='right')
+ttk.Button(bill_info,text='Remove item',style='Soft.TButton',command=lambda:remove_cart()).pack(side='right',padx=5)
 cart=[]
+def stock_preview():
+    pid=combo_id(bill_product.get())
+    product=con.execute('SELECT stock,unit FROM products WHERE id=?',(pid,)).fetchone()
+    if product:
+        remaining=product[0]-sum(x['qty'] for x in cart if x['pid']==pid)
+        available_stock.set(f'Available  {remaining:,.4f}'.rstrip('0').rstrip('.')+' '+product[1])
+    else:
+        available_stock.set('Choose a product')
+_rate_snapshot=None
 def selected_product(_=None):
+    global _rate_snapshot
     pid=combo_id(bill_product.get())
     if pid:
         r=con.execute('SELECT rate,unit FROM products WHERE id=?',(pid,)).fetchone()
-        bill_rate_label.configure(text=f'Rate / {r[1]} (editable)')
-        bill_rate.delete(0,'end');bill_rate.insert(0,str(r[0]));bill_qty.delete(0,'end');bill_qty.insert(0,'1')
-bill_product.bind('<<ComboboxSelected>>',selected_product)
-# Pack the action bar FIRST against the bottom edge. The expanding invoice table
-# must never push Save/PDF/Print controls outside the visible window.
-bottom=ttk.Frame(f,padding=10)
-bottom.pack(side='bottom',fill='x',padx=8,pady=(4,8))
-cart_tree=table(f,('Product','Qty','Rate','GST %','Line total'))
-cart_tree.configure(selectmode='extended')
-total_lbl=ttk.Label(bottom,text='Total: ₹0.00',font=('Segoe UI',15,'bold'));total_lbl.pack(side='left',padx=10)
-ttk.Label(bottom,text='Paid now ₹').pack(side='left');bill_paid=ttk.Entry(bottom,width=15);bill_paid.insert(0,'0');bill_paid.pack(side='left',padx=5)
+        _rate_snapshot=(pid,*r)
+        bill_rate_label.configure(text=f'Rate / {r[1]}')
+        bill_rate.delete(0,'end');bill_rate.insert(0,str(r[0]))
+        bill_qty.delete(0,'end');bill_qty.insert(0,'1')
+        if _ is not None:
+            bill_qty.focus_set()
+            bill_qty.select_range(0,'end')
+    stock_preview()
 
+bill_product.bind('<<ComboboxSelected>>',selected_product)
+bill_qty.bind('<Return>',lambda e:(bill_rate.focus_set(),bill_rate.select_range(0,'end')))
+bill_rate.bind('<Return>',lambda e:add_to_cart())
+bag_rate.bind('<Return>',lambda e:add_bags())
+cart_tree=table(f,('Product','Qty','Rate','GST %','Line total'),(244,110,102,78,130))
+cart_tree.configure(selectmode='extended',height=5)
+for col in ('Qty','Rate','GST %','Line total'):
+    cart_tree.column(col,anchor='e')
+    cart_tree.heading(col,anchor='e')
+checkout=panel(f,padx=12,pady=10)
+checkout.pack(fill='x',padx=10,pady=(0,7))
+total_lbl=tk.Label(checkout,text='Total   ₹0.00',font=(FONT,16,'bold'),bg=WHITE,fg=GREEN)
+total_lbl.grid(row=0,column=0,sticky='w',padx=(0,8))
+checkout.columnconfigure(0,weight=1)
+bill_method=ttk.Combobox(checkout,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=13)
+bill_method.set('Cash')
+bill_method.grid(row=0,column=1,padx=4)
+tk.Label(checkout,text='Paid now ₹',bg=WHITE,fg=INK,font=(FONT,10)).grid(row=0,column=2,padx=5)
+paid_text=tk.StringVar(value='0')
+bill_paid=ttk.Entry(checkout,width=12,textvariable=paid_text)
+bill_paid.grid(row=0,column=3,padx=5)
 def cart_total():return round(sum(x['total'] for x in cart),2)
-account_preview=tk.StringVar(value='Customer account: select a customer to view previous pending / advance')
-ttk.Label(f,textvariable=account_preview,foreground=GREEN,font=('Segoe UI',10,'bold')).pack(anchor='w',padx=14,pady=2)
+def settle_bill():
+    _,credit=customer_account_position(combo_id(bill_customer.get()))
+    paid_text.set(f'{max(0,cart_total()-credit):.2f}')
+    if bill_method.get()=='Credit':bill_method.set('Cash')
+ttk.Button(checkout,text='Pay this bill',command=settle_bill,style='Soft.TButton').grid(row=0,column=4,padx=(4,0))
+account_preview=tk.StringVar()
+tk.Label(checkout,textvariable=account_preview,bg=WHITE,fg=GREEN,font=(FONT,10,'bold'),anchor='w',
+         justify='left',wraplength=720).grid(row=1,column=0,columnspan=5,sticky='ew',pady=(9,0))
+bottom=ttk.Frame(f)
+bottom.pack(fill='x',padx=10,pady=(2,9))
 def refresh_account_preview(*_):
     cid=combo_id(bill_customer.get())
     due,credit=customer_account_position(cid)
-    new_total=cart_total()
-    applied=min(credit,new_total)
-    net_due=max(0,round(due+new_total-credit,2))
-    account_preview.set(f'Previous Pending: {money(due)}  |  Available Advance: {money(credit)}  |  Advance adjusted: {money(applied)}  |  Total Payable (before new cash): {money(net_due)}')
+    current=cart_total()
+    try:
+        paid=currency(paid_text.get() or '0')
+    except ValueError:
+        account_preview.set('Check the payment amount. Use up to two decimal places.')
+        return
+    balance=round(due+current-credit-paid,2)
+    status=f'Due after payment  {money(balance)}' if balance>=0 else f'Advance after payment  {money(-balance)}'
+    if cid:
+        account_preview.set(f'Previous due  {money(due)}     •     Previous advance  {money(credit)}     •     {status}')
+    else:
+        account_preview.set('Walk-in customer     •     '+('Full payment required' if balance else 'Paid in full'))
+paid_text.trace_add('write',refresh_account_preview)
 bill_customer.bind('<<ComboboxSelected>>',refresh_account_preview)
 
 def render_cart():
-    fill(cart_tree,[(x['name'],x['qty'],money(x['rate']),x['tax'],money(x['total'])) for x in cart]);total_lbl.config(text='Total: '+money(cart_total()));refresh_account_preview()
+    fill(cart_tree,[(x['name'],x['qty'],money(x['rate']),x['tax'],money(x['total'])) for x in cart])
+    total_lbl.config(text='Total   '+money(cart_total()))
+    refresh_account_preview()
+    stock_preview()
 def add_to_cart():
     try:
         pid=combo_id(bill_product.get());qty=num(bill_qty.get());rate=num(bill_rate.get())
-        if not pid or qty<=0:raise ValueError('Choose product and positive quantity')
+        if not pid or qty<=0 or rate<=0:raise ValueError('Choose a product and enter a positive quantity and rate.')
         p=con.execute('SELECT name,stock,tax FROM products WHERE id=?',(pid,)).fetchone()
         existing=sum(x['qty'] for x in cart if x['pid']==pid)
         if existing+qty>p[1]+1e-8:raise ValueError(f'Insufficient stock. Available: {p[1]}')
-        tax=p[2];cart.append(dict(pid=pid,name=p[0],qty=qty,rate=rate,tax=tax,total=round(qty*rate*(1+tax/100),2)))
+        tax=p[2];cart.append(dict(pid=pid,name=p[0],qty=qty,rate=rate,tax=tax,total=line_amount(qty,rate,tax)))
         render_cart()
     except ValueError as ex:messagebox.showerror('Billing error',str(ex))
 def add_bags():
@@ -2059,11 +2324,11 @@ def add_bags():
         already=sum(x['qty'] for x in cart if x['pid']==bag[0])
         if qty+already>bag[1]+1e-8:
             raise ValueError(f'Insufficient packing bags. Available: {bag[1]:g} Nos. Record a bag purchase or stock adjustment first.')
-        cart.append(dict(pid=bag[0],name='Packing Bag',qty=qty,rate=rate,tax=0,total=round(qty*rate,2)))
+        cart.append(dict(pid=bag[0],name='Packing Bag',qty=qty,rate=rate,tax=0,total=line_amount(qty,rate)))
         render_cart()
     except ValueError as ex:messagebox.showerror('Bag charge',str(ex))
-ttk.Button(top,text='Add Bag Charge',command=add_bags).grid(row=2,column=4,columnspan=2,padx=8)
 def remove_cart():
+    global active_draft
     # The Treeview is a view: always remove from the in-memory cart as well.
     active=_active_cart_editor.get('finish') if '_active_cart_editor' in globals() else None
     if active and not active(save=False):return
@@ -2076,9 +2341,13 @@ def remove_cart():
         return
     for index in indexes:
         if 0<=index<len(cart):cart.pop(index)
+    if not cart:
+        paid_text.set('0')
+        active_draft=None
     render_cart()
 
 def clear_cart():
+    global active_draft
     active=_active_cart_editor.get('finish') if '_active_cart_editor' in globals() else None
     if active:active(save=False)
     if not cart:return messagebox.showinfo('Clear bill','The bill has no items.')
@@ -2087,6 +2356,8 @@ def clear_cart():
         'Existing saved invoices and stock will not be changed.',icon='warning'):
         return
     cart.clear()
+    active_draft=None
+    paid_text.set('0')
     render_cart()
 
 def delete_selected_cart_key(event):
@@ -2095,9 +2366,6 @@ def delete_selected_cart_key(event):
     remove_cart()
     return 'break'
 
-ttk.Button(top,text='Add Item',command=add_to_cart).grid(row=1,column=6,padx=12)
-ttk.Button(bottom,text='REMOVE SELECTED ITEM(S)',command=remove_cart).pack(side='right',padx=5)
-ttk.Button(bottom,text='CLEAR ALL ITEMS',command=clear_cart).pack(side='right',padx=5)
 cart_tree.bind('<Delete>',delete_selected_cart_key)
 
 last_saved_invoice_id = None
@@ -2113,39 +2381,99 @@ def print_last_saved_bill():
     except Exception as ex:
         messagebox.showerror("Print error", str(ex))
 
-def create_invoice():
-    global last_saved_invoice_id
+def validate_cart(items):
+    if not isinstance(items,list) or not items:
+        raise ValueError('Add at least one item.')
+    quantities={}
+    for item in items:
+        if not isinstance(item,dict) or any(type(item[k]) not in (float,int) for k in ('qty','rate','tax','total')):
+            raise ValueError('Invalid draft item values.')
+        pid=item['pid']
+        qty,rate,tax=num(item['qty']),num(item['rate']),num(item['tax'])
+        product=con.execute('SELECT name,stock,active,tax FROM products WHERE id=?',(pid,)).fetchone()
+        if not product or not product[2] or product[0]!=item['name']:
+            raise ValueError('A product has changed or is inactive. Remove it and reselect it.')
+        if qty<=0 or rate<=0 or (product[0]=='Packing Bag' and not qty.is_integer()):
+            raise ValueError('Use positive quantities and rates, and whole bags.')
+        if tax!=product[3] or line_amount(qty,rate,tax)!=item['total'] or item['total']<=0:
+            raise ValueError('Check the tax, rate and total for '+product[0]+'. Remove the item and add it again.')
+        quantities[pid]=quantities.get(pid,0)+qty
+        if quantities[pid]>product[1]+1e-8:
+            raise ValueError(f'Insufficient stock for {product[0]}. Available {product[1]:g}.')
+
+def create_invoice(open_output=True):
+    global last_saved_invoice_id,active_draft
     try:
-        if not cart:raise ValueError('Add at least one item')
-        cid=combo_id(bill_customer.get());paid=num(bill_paid.get() or '0');total=cart_total()
-        opening_due,opening_advance=customer_account_position(cid)
-        if paid>total+0.001 and not cid:raise ValueError('Select a saved customer to record the extra amount as customer advance')
-        invoice_paid=min(paid,total)
-        advance=round(max(0,paid-total),2)
-        if not cid and paid<total-0.001:raise ValueError('Credit sale requires a saved customer')
-        if not setting('gstin').strip() and any(x['tax'] > 0 for x in cart):raise ValueError('GSTIN is blank. Set product GST rates to 0 for a non-GST sales bill; verify tax treatment before issuing bills.')
-        subtotal=round(sum(x['qty']*x['rate'] for x in cart),2);tax_total=round(total-subtotal,2)
+        active=_active_cart_editor.get('finish')
+        if active and not active():return
+        if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
+        cid=combo_id(bill_customer.get())
+        paid=currency(paid_text.get() or '0')
+        method=bill_method.get()
+        if paid and method=='Credit':
+            raise ValueError('Select the payment method for the amount received, or enter zero for credit.')
         with con:
-            for x in cart:
-                if x['pid'] is None:continue
-                updated=con.execute('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?',(x['qty'],x['pid'],x['qty'])).rowcount
-                if not updated:raise ValueError('Stock changed. Recheck '+x['name'])
-            seq=con.execute('SELECT last_number FROM invoice_sequence WHERE id=1').fetchone()[0]+1
+            # Reserve the writer before checking available stock and account balances.
+            con.execute('BEGIN IMMEDIATE')
+            validate_cart(cart)
+            if cid and not con.execute('SELECT 1 FROM customers WHERE id=?',(cid,)).fetchone():
+                raise ValueError('Reselect the customer before billing.')
+            total=cart_total()
+            opening_due,opening_advance=customer_account_position(cid)
+            if not cid and paid!=total:
+                raise ValueError('Walk-in bills require exact payment. Select a customer for credit or an advance.')
+            invoice_paid=min(paid,total)
+            advance=round(max(0,paid-total),2)
+            if not setting('gstin').strip() and any(x['tax']>0 for x in cart):
+                raise ValueError('GSTIN is blank. Check shop settings and product GST rates before billing.')
+            subtotal=round(sum(line_amount(x['qty'],x['rate']) for x in cart),2)
+            tax_total=round(total-subtotal,2)
+            now=datetime.now()
+            created=now.isoformat(timespec='seconds')
+            seq=con.execute('SELECT last_number+1 FROM invoice_sequence WHERE id=1').fetchone()[0]
             con.execute('UPDATE invoice_sequence SET last_number=? WHERE id=1',(seq,))
-            invnum=f'ASCT/{datetime.now():%Y%m%d}/{seq:05d}'
-            cur=con.execute('INSERT INTO invoices(number,customer_id,created,subtotal,tax_total,total,paid,notes,opening_due,opening_advance) VALUES(?,?,?,?,?,?,?,?,?,?)',(invnum,cid,datetime.now().isoformat(timespec='seconds'),subtotal,tax_total,total,invoice_paid,bill_method.get(),opening_due,opening_advance))
-            iid=cur.lastrowid
-            for x in cart:con.execute('INSERT INTO invoice_items(invoice_id,product_id,description,qty,rate,tax_rate,line_total) VALUES(?,?,?,?,?,?,?)',(iid,x['pid'],x['name'],x['qty'],x['rate'],x['tax'],x['total']))
-            if invoice_paid>0:con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',(iid,datetime.now().isoformat(timespec='seconds'),invoice_paid,bill_method.get()))
-            if advance>0:con.execute('INSERT INTO customer_payments(customer_id,created,amount,method,reference) VALUES(?,?,?,?,?)',(cid,datetime.now().isoformat(timespec='seconds'),advance,bill_method.get(),'Advance received with '+invnum))
-        last_saved_invoice_id = iid
-        try:
-            draft_path=DATA/'current_bill_draft.json'
-            if draft_path.exists():draft_path.unlink()
-        except OSError:pass
-        cart.clear();render_cart();bill_paid.delete(0,'end');bill_paid.insert(0,'0');bill_datetime.set(datetime.now().strftime('%d-%m-%Y  %I:%M %p'));refresh_all()
+            invnum=f'ASCT/{now:%Y%m%d}/{seq:05d}'
+            iid=con.execute('''SELECT MAX(?,1+COALESCE((SELECT MAX(id) FROM invoices),0),
+                1+COALESCE((SELECT MAX(invoice_id) FROM deleted_invoices),0))''',(seq,)).fetchone()[0]
+            con.execute('''INSERT INTO invoices(id,number,customer_id,created,subtotal,tax_total,total,
+                paid,notes,opening_due,opening_advance) VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+                (iid,invnum,cid,created,subtotal,tax_total,total,invoice_paid,method,opening_due,opening_advance))
+            for x in cart:
+                item=con.execute('''INSERT INTO invoice_items(invoice_id,product_id,description,qty,rate,
+                    tax_rate,line_total) VALUES(?,?,?,?,?,?,?)''',
+                    (iid,x['pid'],x['name'],x['qty'],x['rate'],x['tax'],x['total']))
+                post_sale_stock(item.lastrowid,x['pid'],x['qty'],created)
+            if invoice_paid>0:
+                con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',
+                            (iid,created,invoice_paid,method))
+            if advance>0:
+                con.execute('INSERT INTO customer_payments(customer_id,created,amount,method,reference) VALUES(?,?,?,?,?)',
+                            (cid,created,advance,method,'Advance received with '+invnum))
+    except (ValueError,sqlite3.Error,KeyError,TypeError,OverflowError) as ex:
+        messagebox.showerror('Invoice error',str(ex))
+        return None
+    # From here the sale is committed. Never ask the cashier to retry the sale.
+    cart.clear()
+    try:
+        last_saved_invoice_id=iid
+        last_bill_text.set('Saved   '+invnum)
+        if active_draft:
+            try:
+                if DRAFT_FILE.exists() and json.loads(DRAFT_FILE.read_text(encoding='utf-8')).get('saved')==active_draft:
+                    DRAFT_FILE.unlink()
+            except (OSError,ValueError,AttributeError):
+                messagebox.showwarning('Bill saved','The draft could not be cleared. Do not enter this bill twice.')
+        active_draft=None
+        paid_text.set('0')
+        bill_method.set('Cash')
+        bill_customer.set('Walk-in')
+        customer_search.set('')
+        render_cart()
+        bill_datetime.set(datetime.now().strftime('%d %b %Y   %I:%M %p'))
+        refresh_all()
         try:
             pdf=save_invoice_pdf(iid)
+            if not open_output:return iid
             try:
                 open_pdf(pdf)
             except Exception as open_ex:
@@ -2155,43 +2483,62 @@ def create_invoice():
         except Exception as ex:
             messagebox.showwarning('Bill saved; PDF issue',f'Invoice {invnum} was saved in database. PDF failed: {ex}')
         return iid
-    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Invoice error',str(ex))
-ttk.Button(bottom,text='PRINT BILL',command=print_last_saved_bill).pack(side='right',padx=5)
-ttk.Button(bottom,text='SAVE BILL + OPEN PDF',command=create_invoice).pack(side='right',padx=5)
-ttk.Label(bottom,text='Save = 80mm PDF • Print = thermal printer • WhatsApp = colour PNG',foreground=GREEN).pack(side='right',padx=6)
-
+    except Exception as ex:
+        messagebox.showwarning('Bill saved',f'{invnum} is saved. Do not re-enter this bill.\nRefresh failed: {ex}')
+    return iid
 # History and payment
-f=tabs['Payments & History'];bar=ttk.LabelFrame(f,text='Receive Customer Payment',padding=10);bar.pack(fill='x',padx=8,pady=8)
+f=tabs['Payments & History'];bar=ttk.LabelFrame(f,text='Receive an invoice payment',padding=10);bar.pack(fill='x',padx=8,pady=8)
 ttk.Label(bar,text='Invoice').grid(row=0,column=0,padx=4);payment_invoice=ttk.Combobox(bar,state='readonly',width=47);payment_invoice.grid(row=0,column=1,padx=4)
 payment_amount=entry(bar,'Amount ₹',0,1);ttk.Label(bar,text='Method').grid(row=0,column=4);payment_method=ttk.Combobox(bar,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=16);payment_method.set('UPI');payment_method.grid(row=0,column=5)
 # Search and invoice recovery controls are positioned above the table so they remain visible.
 history_actions=ttk.Frame(f);history_actions.pack(fill='x',padx=9,pady=5)
-ttk.Label(history_actions,text='Find old bill (invoice / customer / date):').pack(side='left',padx=5)
+ttk.Label(history_actions,text='Find bill, customer or date').pack(side='left',padx=5)
 history_search=tk.StringVar()
 history_search_entry=ttk.Entry(history_actions,textvariable=history_search,width=29)
 history_search_entry.pack(side='left',padx=5)
-ttk.Label(f,text='Double-click any invoice to view full details. Original invoice number, date, items and rates are retained.',foreground=GREEN).pack(anchor='w',padx=13)
-history_tree=table(f,('ID','Invoice','Date','Customer','Total','Received','Balance','Method'))
+ttk.Label(f,text='Invoice balances exclude separate account credits. Check the Customer Ledger for the net amount due.',foreground=GREEN).pack(anchor='w',padx=13)
+history_tree=table(f,('ID','Invoice','Date','Customer','Total','Received','Bill balance','Method'),(48,175,139,158,100,95,110,95))
 history_tree.configure(selectmode='extended')
-ttk.Label(f,text='Multiple bills: Ctrl+Click to select individual rows; Shift+Click to select a range. Delete moves ALL selected bills to Recycle Bin.',foreground=GREEN).pack(anchor='w',padx=13)
+ttk.Label(f,text='Double-click to view. Use Ctrl or Shift to select multiple bills for the 30-day recycle bin.',foreground=GREEN).pack(anchor='w',padx=13)
+def collectible_invoices():
+    # An account payment may already cover part or all of an invoice. Leave
+    # historic rows untouched and apply those credits to the oldest bills first.
+    remaining={}
+    for iid,number,cid,name,balance in rows("""SELECT i.id,i.number,i.customer_id,
+            COALESCE(c.name,'Walk-in'),ROUND(i.total-i.paid,2) FROM invoices i
+            LEFT JOIN customers c ON c.id=i.customer_id WHERE i.total-i.paid>0.005
+            ORDER BY i.created DESC,i.id DESC"""):
+        if cid is not None:
+            if cid not in remaining:remaining[cid]=customer_account_position(cid)[0]
+            balance=min(remaining[cid],balance)
+            remaining[cid]=round(remaining[cid]-balance,2)
+        if balance>0:yield iid,number,name,balance
+
 def refresh_history():
-    data=rows('SELECT i.id,i.number,i.created,COALESCE(c.name,"Walk-in Customer"),i.total,i.paid,ROUND(i.total-i.paid,2),i.notes FROM invoices i LEFT JOIN customers c ON i.customer_id=c.id ORDER BY i.id DESC LIMIT 1000')
     term=history_search.get().strip().casefold()
-    display=[(a,b,d[:16].replace('T',' '),c,money(t),money(p),money(bal),n) for a,b,d,c,t,p,bal,n in data]
-    if term:display=[r for r in display if any(term in str(v).casefold() for v in r[:4])]
-    fill(history_tree,display)
-    old=payment_invoice.get();options=[f'{a} | {b} | {c} | Due {bal:.2f}' for a,b,c,bal in rows('SELECT i.id,i.number,COALESCE(c.name,"Walk-in"),ROUND(i.total-i.paid,2) FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.total-i.paid>0.005 ORDER BY i.id DESC')]
-    payment_invoice['values']=options;payment_invoice.set(old if old in options else '')
+    sql="""SELECT i.id,i.number,i.created,COALESCE(c.name,'Walk-in Customer'),
+        i.total,i.paid,ROUND(i.total-i.paid,2),i.notes FROM invoices i
+        LEFT JOIN customers c ON i.customer_id=c.id ORDER BY i.id DESC"""
+    data=rows(sql if term else sql+' LIMIT 1000')
+    fill(history_tree,[(a,b,d[:16].replace('T',' '),c,money(t),money(p),money(bal),n)
+         for a,b,d,c,t,p,bal,n in data if not term or any(term in str(v).casefold() for v in (a,b,c,d.replace('T',' ')))])
+    old=payment_invoice.get()
+    options=[f'{a} | {b} | {c} | Due {bal:.2f}' for a,b,c,bal in collectible_invoices()]
+    payment_invoice['values']=options
+    payment_invoice.set(old if old in options else '')
 def receive_payment():
     try:
-        iid=combo_id(payment_invoice.get());amount=num(payment_amount.get())
+        iid=combo_id(payment_invoice.get());amount=currency(payment_amount.get())
         if not iid or amount<=0:raise ValueError('Select invoice and positive amount')
         with con:
-            updated=con.execute('UPDATE invoices SET paid=paid+? WHERE id=? AND total-paid>=?',(amount,iid,amount-0.001)).rowcount
+            con.execute('BEGIN IMMEDIATE')
+            due=next((balance for key,_,_,balance in collectible_invoices() if key==iid),0)
+            if amount>due:raise ValueError(f'Only {money(due)} remains after account payments. Use the ledger for advances.')
+            updated=con.execute('UPDATE invoices SET paid=ROUND(paid+?,2) WHERE id=? AND total-paid>=?',(amount,iid,amount-0.001)).rowcount
             if not updated:raise ValueError('Amount exceeds pending balance')
             con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',(iid,datetime.now().isoformat(timespec='seconds'),amount,payment_method.get()))
         payment_amount.delete(0,'end');refresh_all();messagebox.showinfo('Payment saved','Customer balance updated')
-    except ValueError as ex:messagebox.showerror('Payment error',str(ex))
+    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Payment error',str(ex))
 ttk.Button(bar,text='Receive Payment',command=receive_payment).grid(row=1,column=0,columnspan=6,pady=7)
 history_search.trace_add('write',lambda *_:refresh_history())
 
@@ -2228,8 +2575,9 @@ def view_old_bill(event=None):
     ttk.Label(win,text=f'Subtotal: {money(subtotal)}     Tax: {money(tax)}     TOTAL: {money(total)}     Received: {money(paid)}     Due: {money(total-paid)}',font=('Segoe UI',11,'bold')).pack(pady=9)
     controls=ttk.Frame(win,padding=10);controls.pack(fill='x')
     ttk.Button(controls,text='OPEN / VIEW PDF',command=lambda:open_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='REGENERATE MISSING PDF',command=lambda:regenerate_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='PRINT AGAIN',command=lambda:print_old_bill_pdf(iid)).pack(side='left',padx=5)
+    ttk.Button(controls,text='Recreate PDF',command=lambda:regenerate_old_bill_pdf(iid)).pack(side='left',padx=5)
+    ttk.Button(controls,text='Print preview',command=lambda:preview_thermal_pdf(iid)).pack(side='left',padx=4)
+    ttk.Button(controls,text='Print again',command=lambda:print_old_bill_pdf(iid)).pack(side='left',padx=5)
     ttk.Button(controls,text='Close',command=win.destroy).pack(side='right',padx=5)
 
 def existing_or_rebuilt_pdf(iid):
@@ -2266,10 +2614,10 @@ def print_old_bill_pdf(iid=None):
     except Exception as ex:messagebox.showerror('Print old bill error',str(ex))
 
 history_tree.bind('<Double-1>',view_old_bill)
-ttk.Button(history_actions,text='VIEW OLD BILL',command=view_old_bill).pack(side='left',padx=4)
-ttk.Button(history_actions,text='RECREATE PDF',command=regenerate_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_actions,text='PRINT AGAIN',command=print_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_actions,text='DELETE BILL (30-DAY RECYCLE)',command=lambda:delete_history_invoice()).pack(side='left',padx=4)
+ttk.Button(history_actions,text='View bill',command=view_old_bill).pack(side='left',padx=4)
+ttk.Button(history_actions,text='Recreate PDF',command=regenerate_old_bill_pdf).pack(side='left',padx=4)
+ttk.Button(history_actions,text='Print again',command=print_old_bill_pdf).pack(side='left',padx=4)
+ttk.Button(history_actions,text='Recycle selected',style='Danger.TButton',command=lambda:delete_history_invoice()).pack(side='left',padx=4)
 
 def print_selected():
     sel=history_tree.selection()
@@ -2296,29 +2644,7 @@ def customer_account_totals():
 
 # Private management profitability analysis: estimated COGS at current product cost.
 # Historical unit costs were not stored on invoice items in earlier versions.
-pl_tab=add_scrollable_page('Profit & Loss')
-pl_page=tab_pages['Profit & Loss']
-r,c=divmod(len(tabs)-1,5)
-nav.grid_columnconfigure(c,weight=1)
-pl_nav_button=tk.Button(nav,text='Profit & Loss (Internal)',command=lambda:nb.select(pl_page),
-          font=('Segoe UI',9,'bold'),bg='#E8EFEA',fg=DARK,
-          padx=5,pady=6,wraplength=175)
-pl_nav_button.grid(row=r,column=c,sticky='nsew',padx=2,pady=2)
-nav_buttons['Profit & Loss']=pl_nav_button
-
-def highlight_active_tab(event=None):
-    current=nb.select()
-    for label,button in nav_buttons.items():
-        active=current==str(tab_pages[label])
-        button.configure(bg=GREEN if active else '#E8EFEA',
-                         fg='#FFFFFF' if active else DARK,
-                         activebackground=GREEN if active else '#CDE7D7',
-                         activeforeground='#FFFFFF' if active else DARK,
-                         relief='solid' if active else 'groove',
-                         bd=2 if active else 1,
-                         highlightbackground=GOLD if active else '#E8EFEA')
-nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
-root.after_idle(highlight_active_tab)
+pl_tab=tabs['Profit & Loss']
 ttk.Label(pl_tab,text='Profit & Loss — INTERNAL MANAGEMENT ONLY',
           font=('Segoe UI',17,'bold'),foreground=GREEN).pack(anchor='w',padx=15,pady=(12,6))
 ttk.Label(pl_tab,text='Estimated profit uses current product cost; older invoice item costs were not saved. This is NOT audited historical profit.',
@@ -2367,8 +2693,9 @@ def refresh_reports():
     sales=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0),COALESCE(SUM(total-paid),0) FROM invoices').fetchone()
     account_received=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
     expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses').fetchone()[0]
-    summary.config(text=f'Total Sales: {money(sales[0])}     Received: {money(sales[1]+account_received)}     Outstanding: {money(sales[2]-account_received)}\nRecorded Expenses: {money(expenses)}     (Profit requires full cost and expense tracking)')
-    data=customer_account_totals()
+    data,due,advance=balance_totals()
+    summary.config(text=f'Sales {money(sales[0])}     Received {money(sales[1]+account_received)}     Expenses {money(expenses)}\n'
+                        f'Outstanding {money(due)}     Customer advances {money(advance)}')
     fill(reports_ledger_tree,[(n,p,money(s),money(paid),money(due)) for n,p,s,paid,due in data])
 actions=ttk.Frame(f,padding=8);actions.pack(fill='x')
 def export_csv():
@@ -2381,10 +2708,11 @@ def export_csv():
 def backup():
     path=filedialog.asksaveasfilename(defaultextension='.db',initialfile='ASCT_backup_'+datetime.now().strftime('%Y%m%d_%H%M')+'.db',filetypes=[('Database','*.db')])
     if path:
-        dest=sqlite3.connect(path)
-        try:con.backup(dest)
-        finally:dest.close()
-        messagebox.showinfo('Backup saved',path)
+        try:
+            verified_backup(path)
+            messagebox.showinfo('Backup verified',path)
+        except (OSError,sqlite3.Error,ValueError,RuntimeError) as ex:
+            messagebox.showerror('Backup failed',str(ex))
 def add_expense():
     win=tk.Toplevel(root);win.title('Add Expense');win.geometry('400x170');desc=entry(win,'Description',0);amt=entry(win,'Amount ₹',1)
     def save():
@@ -2413,7 +2741,7 @@ def save_settings():
     messagebox.showinfo('Saved','Shop details saved. New invoice prints will use these details.')
 ttk.Button(settings_frame,text='Browse Logo',command=choose_logo).grid(row=6,column=2,padx=8)
 ttk.Button(f,text='Save Shop Settings',command=save_settings).pack(anchor='w',padx=15,pady=12)
-ttk.Label(f,text='GSTIN can be left blank. PDF automatically saves under AppData\\Local\\AS_Coconut_Traders\\Customer_Bills\\CustomerName_ID.\nUse Payments & History to open or print invoices. Existing saved bills are not modified.',justify='left').pack(anchor='w',padx=15)
+ttk.Label(f,text='GSTIN can be left blank. PDF automatically saves under AppData\\Local\\AS_Coconut_Traders_V72_Fresh_Start\\Customer_Bills\\CustomerName_ID.\nUse Payments & History to open or print invoices. Existing saved bills are not modified.',justify='left').pack(anchor='w',padx=15)
 
 def safe_folder(name):
     # Customer name is display-only; prevent path traversal and invalid Windows characters.
@@ -2426,7 +2754,7 @@ def pdf_location(iid):
     number,name,cid=inv
     folder=DATA/'Customer_Bills'/f'{safe_folder(name)}_{cid}'
     folder.mkdir(parents=True,exist_ok=True)
-    return folder/(number.replace('/','_')+'.pdf')
+    return folder/(safe_folder(number)+'.pdf')
 
 def draw_invoice_watermark(canvas, doc):
     """Diagonal full-page AS COCONUT TRADERS watermark on every PDF page."""
@@ -2464,41 +2792,40 @@ def invoice_items_with_units(iid):
     return result
 
 def receipt_data(iid):
-    """Single accounting snapshot shared by the PDF receipt and WhatsApp image."""
-    inv=con.execute('SELECT i.number,i.created,COALESCE(c.name,"Walk-in Customer"),COALESCE(c.phone,""),COALESCE(c.address,""),i.subtotal,i.tax_total,i.total,i.paid,i.opening_due,i.opening_advance FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?',(iid,)).fetchone()
-    if not inv: raise ValueError('Invoice not found')
-    number,created,name,phone,address,sub,tax,total,paid,opening_due,opening_advance=inv
+    """Combine the original opening balance and only payments linked to this bill."""
+    inv=con.execute("""SELECT i.number,i.created,COALESCE(c.name,'Walk-in Customer'),
+        COALESCE(c.phone,''),COALESCE(c.address,''),COALESCE(c.gstin,''),
+        i.subtotal,i.tax_total,i.total,i.paid,i.opening_due,i.opening_advance
+        FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?""",(iid,)).fetchone()
+    if not inv:raise ValueError('Invoice not found')
+    number,created,name,phone,address,gstin,sub,tax,total,paid,due,advance=inv
     items=invoice_items_with_units(iid)
-    extra=con.execute("SELECT COALESCE(SUM(cp.amount),0) FROM customer_payments cp JOIN invoices i ON i.customer_id=cp.customer_id WHERE i.id=? AND cp.reference=?",(iid,'Advance received with '+number)).fetchone()[0] or 0
-    first=con.execute('SELECT amount FROM payments WHERE invoice_id=? ORDER BY id LIMIT 1',(iid,)).fetchone()
-    first_paid=float(first[0]) if first else 0.0
-    net=round(float(opening_due)+float(total)-float(opening_advance)-float(paid)-float(extra),2)
-    amounts=[("TODAY'S PURCHASE AMOUNT",float(total))]
-    if opening_due>0.005:amounts.append(('PREVIOUS PENDING AMOUNT (+)',float(opening_due)))
-    if opening_advance>0.005:amounts.append(('PREVIOUS ADVANCE AMOUNT (-)',-float(opening_advance)))
-    if first_paid+float(extra)>0.005:amounts.append(('AMOUNT PAID NOW (-)',-(first_paid+float(extra))))
-    if paid-first_paid>0.005:amounts.append(('LATER PAYMENT RECEIVED (-)',-(float(paid)-first_paid)))
-    amounts.append(('TOTAL PENDING AMOUNT TO PAY' if net>=-0.005 else 'AVAILABLE ADVANCE BALANCE',abs(net)))
-    return dict(number=number,created=created,name=name,phone=phone,address=address,items=items,amounts=amounts,subtotal=float(sub),tax=float(tax),total=float(total))
-
-def receipt_lines(iid):
-    """Semantic lines; the printer and PNG use identical values."""
-    d=receipt_data(iid)
-    lines=[('shop',setting('shop_name') or 'AS COCONUT TRADERS'),('center',setting('phone')),('center',setting('website')),('rule',''),('heading','SALES BILL'),('text','Bill: '+d['number']),('text','Date: '+d['created'][:16].replace('T',' ')),('text','Customer: '+d['name'])]
-    if d['phone']:lines.append(('text','Phone: '+d['phone']))
-    if d['address']:lines.append(('text','Address: '+d['address']))
-    lines += [('rule',''),('columns','ITEM                 QTY      AMOUNT')]
-    for desc,qty,rate,tax,amount,unit in d['items']:
-        lines.append(('item',str(desc)))
-        lines.append(('itemdetail',f'{qty:g} {unit} x {rate:,.2f}'+(f'  GST {tax:g}%' if tax else '')+'     '+f'{amount:,.2f}'))
-    lines.append(('rule',''))
-    for index,(label,value) in enumerate(d['amounts']):
-        lines.append(('total' if index==len(d['amounts'])-1 else 'amount',(label,value)))
-    lines += [('rule',''),('footer','THANK YOU FOR YOUR BUSINESS!'),('center','Please keep this receipt')]
-    return lines
+    extra=con.execute("""SELECT COALESCE(SUM(cp.amount),0) FROM customer_payments cp
+        JOIN invoices i ON i.customer_id=cp.customer_id WHERE i.id=? AND cp.reference=?""",
+        (iid,'Advance received with '+number)).fetchone()[0]
+    # A credit sale may have no payment at all until a later date. The first
+    # payment row alone does not establish that the customer paid at checkout.
+    initial,methods=con.execute("""SELECT COALESCE(SUM(amount),0),GROUP_CONCAT(DISTINCT method)
+        FROM payments WHERE invoice_id=? AND created=?""",(iid,created)).fetchone()
+    initial=min(initial,paid)
+    net=round(due+total-advance-paid-extra,2)
+    amounts=[]
+    if any(item[3] for item in items):
+        amounts.extend([('Subtotal',sub),('GST',tax)])
+    amounts.append(('Bill total',total))
+    if due>0.005:amounts.append(('Previous pending',due))
+    if advance>0.005:amounts.append(('Previous advance',-advance))
+    if initial+extra>0.005:
+        label='Paid now'+(' ('+methods.replace(',',', ')+')' if methods else '')
+        amounts.append((label,-round(initial+extra,2)))
+    if paid-initial>0.005:amounts.append(('Later receipts',-round(paid-initial,2)))
+    amounts.append(('Available advance' if net<0 else 'Pending to pay',abs(net)))
+    return dict(number=number,created=created,name=name,phone=phone,address=address,
+                gstin=gstin,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
 
 def receipt_logo():
-    """Resolve the owner's ORIGINAL artwork; never substitute a generated logo."""
+    """Use the configured or bundled original artwork, including older file names."""
+    from PIL import Image
     configured=setting('logo_path')
     names=('AS_Coconut_Traders_Logo.png',
            'AS_Coconut_Traders_Header_Logo.png',
@@ -2509,148 +2836,196 @@ def receipt_logo():
     candidates=([Path(configured).expanduser()] if configured else [])
     candidates.extend(root/name for root in roots for name in names)
     for candidate in candidates:
-        if candidate.is_file():
-            try:
-                from PIL import Image
-                with Image.open(candidate) as img: img.verify()
+        try:
+            if candidate.is_file():
+                with Image.open(candidate) as img:img.verify()
                 return candidate
-            except (OSError,ValueError):
-                continue
-    return BASE_DIR/'AS_Coconut_Traders_Logo.png'
+        except (OSError,ValueError,SyntaxError):
+            continue
+    raise FileNotFoundError('Original shop logo missing or damaged. Choose the original PNG under Shop Settings.')
 
-def receipt_pdf_render(iid, output, monochrome=False):
-    """True vector text and rules; colour archive / monochrome thermal print."""
-    from reportlab.pdfgen import canvas as pdfcanvas
-    from reportlab.lib.colors import HexColor, black, white
+def _receipt_wrap(text,width,measure):
+    """Wrap by actual glyph widths, including single long invoice codes or names."""
+    lines=[]
+    line=''
+    for word in str(text).split():
+        candidate=(line+' '+word).strip()
+        if measure(candidate)<=width:
+            line=candidate
+            continue
+        if line:lines.append(line)
+        line=''
+        for letter in word:
+            if line and measure(line+letter)>width:
+                lines.append(line)
+                line=''
+            line+=letter
+    return lines+[line] if line else lines or ['']
+
+def _render_receipt(iid,output=None,monochrome=False):
+    """Lay out the colour PDF, thermal print and WhatsApp image in the same 80 mm frame."""
+    from functools import lru_cache
+    from PIL import Image, ImageDraw, ImageFont
+    from reportlab.lib.utils import ImageReader
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.lib.utils import ImageReader
-    from PIL import Image
-    import textwrap
+    from reportlab.pdfgen.canvas import Canvas
     d=receipt_data(iid)
-    w=80*mm; margin=4.3*mm; usable=w-2*margin
-    green=black if monochrome else HexColor('#06462E')
-    gold=black if monochrome else HexColor('#C89C27')
-    pale=white if monochrome else HexColor('#F0F6ED')
-    font='Helvetica'; bold='Helvetica-Bold'
-    for candidate in ('C:/Windows/Fonts/arial.ttf','/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'):
-        if Path(candidate).exists():
+    width=80*mm
+    margin=4.5*mm
+    usable=width-2*margin
+    scale=4  # pixels per PDF point for the WhatsApp image and shaped Tamil text
+    green='#09533F' if not monochrome else '#000000'
+    ink='#172F29' if not monochrome else '#000000'
+    accent='#BC923B' if not monochrome else '#000000'
+    muted='#475E55' if not monochrome else '#000000'
+    pale='#E9F4EE' if not monochrome else '#FFFFFF'
+    windows=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
+    linux=Path('/usr/share/fonts/truetype')
+
+    @lru_cache(None)
+    def fonts(size,bold,tamil):
+        if tamil:
+            candidates=(windows/('NirmalaB.ttf' if bold else 'Nirmala.ttf'),
+                        windows/('lathab.ttf' if bold else 'latha.ttf'),
+                        linux/'noto'/('NotoSansTamil-Bold.ttf' if bold else 'NotoSansTamil-Regular.ttf'))
+        else:
+            candidates=(windows/('arialbd.ttf' if bold else 'arial.ttf'),
+                        linux/'dejavu'/('DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'))
+        for path in candidates:
+            if not path.is_file():continue
             try:
-                pdfmetrics.registerFont(TTFont('ASBodyV50',candidate));font='ASBodyV50';break
-            except Exception:pass
-    for candidate in ('C:/Windows/Fonts/arialbd.ttf','/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'):
-        if Path(candidate).exists():
-            try:
-                pdfmetrics.registerFont(TTFont('ASBoldV50',candidate));bold='ASBoldV50';break
-            except Exception:pass
-    def wrapped(txt, maxwidth, fontname, fontsize):
-        words=str(txt).split();lines=[];line=''
-        for word in words:
-            trial=(line+' '+word).strip()
-            if pdfmetrics.stringWidth(trial,fontname,fontsize)<=maxwidth:line=trial
-            else:
-                if line:lines.append(line)
-                line=word
-                while pdfmetrics.stringWidth(line,fontname,fontsize)>maxwidth and len(line)>1:
-                    part=line[:-1];lines.append(part);line=line[-1]
-        if line:lines.append(line)
-        return lines or ['']
-    # Calculate required paper height before constructing the single-page PDF.
-    addr=wrapped(setting('address') or '',usable,font,6.1) if setting('address') else []
-    details=[('Bill No',d['number']),('Date',d['created'][:16].replace('T',' ')),('Customer',d['name'])]
-    if d['phone']:details.append(('Mobile',d['phone']))
-    if d['address']:details.append(('Address',d['address']))
-    details_lines=[(k,wrapped(v,usable-27*mm,font,7)) for k,v in details]
-    item_lines=[wrapped(it[0],usable-41*mm,font,6.7) for it in d['items']]
-    summary_lines=[wrapped(label,usable-28*mm,bold if j==len(d['amounts'])-1 else font,6.4) for j,(label,_) in enumerate(d['amounts'])]
-    h=(109*mm+len(addr)*8+sum(max(11,len(v)*9) for _,v in details_lines)
-       +sum(max(34,len(wrapped(it[0],usable-18*mm,font,7))*10+20) for it in d['items'])
-       +sum(max(15,len(v)*9+5) for v in summary_lines))
-    h=max(h,120*mm)
-    c=pdfcanvas.Canvas(str(output),pagesize=(w,h),pageCompression=1)
-    c.setTitle('AS Coconut Traders - '+d['number'])
-    y=h-5*mm
-    def centered(txt,size=8,fontname=None,color=None):
+                font=ImageFont.truetype(str(path),round(size*scale))
+                # Pillow shapes Tamil syllables before embedding them as images.
+                if tamil:return font,None
+                face='ASCTBold' if bold else 'ASCTBody'
+                if face not in pdfmetrics.getRegisteredFontNames():
+                    pdfmetrics.registerFont(TTFont(face,str(path)))
+                return font,face
+            except OSError:continue
+        if tamil:raise ValueError('Install a Tamil font such as Nirmala UI or Noto Sans Tamil to print this bill.')
+        return ImageFont.load_default(size=round(size*scale)),'Helvetica-Bold' if bold else 'Helvetica'
+
+    def runs(text,size,bold):
+        for part in re.findall(r'[\u0b80-\u0bff]+|[^\u0b80-\u0bff]+',text):
+            font,face=fonts(size,bold,'\u0b80'<=part[0]<='\u0bff')
+            span=font.getlength(part)/scale
+            if face:span=max(span,pdfmetrics.stringWidth(part,face,size))
+            yield part,font,face,span
+
+    # Coordinates are measured down from the top. Final page height is known
+    # only once every address, line item and balance has been measured.
+    with Image.open(receipt_logo()) as original:
+        logo=original.convert('RGBA')
+    if monochrome:
+        white=Image.new('L',logo.size,255)
+        white.paste(logo.convert('L'),mask=logo.getchannel('A'))
+        logo=white
+    factor=min(33*mm/logo.width,17*mm/logo.height)
+    lw,lh=logo.width*factor,logo.height*factor
+    top=3*mm
+    y=top+lh+2
+    boxes=[]
+    text_runs=[]
+
+    def rule(color=accent,thickness=.7):
         nonlocal y
-        c.setFillColor(color or black);c.setFont(fontname or font,size)
-        c.drawCentredString(w/2,y,str(txt));y-=size+5
-    def rule():
+        y+=3
+        boxes.append((margin,y,usable,thickness,color))
+        y+=thickness+3
+
+    def row(left,right=None,size=8,bold=False,color=ink,background=None,
+            detail=False,center=False,padding=1):
         nonlocal y
-        c.setStrokeColor(gold);c.setLineWidth(.7);c.line(margin,y,w-margin,y);y-=10
-    logo=receipt_logo()
-    if logo.is_file():
-        try:
-            with Image.open(logo) as im:
-                iw,ih=im.size
-            lw=min(31*mm,usable);lh=lw*ih/iw
-            if lh>16*mm:lh=16*mm;lw=lh*iw/ih
-            c.drawImage(ImageReader(str(logo)),(w-lw)/2,y-lh,width=lw,height=lh,mask='auto')
-            y-=lh+9
-        except Exception:pass
-    centered('AS COCONUT TRADERS',10,bold,green)
-    centered('COCONUT PURCHASE - SALES - WHOLESALE',5.5,font,green)
-    centered(setting('phone') or '9361866945 / 7418989798',7,bold)
-    centered(setting('website') or 'ascoconuttraders.in',6)
-    for line in addr:centered(line,6.1)
-    y-=3;rule()
-    c.setFillColor(green);c.roundRect(margin+17*mm,y-2,usable-34*mm,16,3,stroke=0,fill=1)
-    c.setFillColor(white);c.setFont(bold,10);c.drawCentredString(w/2,y+3,'SALES BILL');y-=15
-    for label,lines in details_lines:
-        c.setFont(bold,7);c.setFillColor(green);c.drawString(margin+2,y,label)
-        c.setFont(font,7);c.setFillColor(black)
-        for j,line in enumerate(lines):c.drawString(margin+29*mm,y-j*9,line)
-        y-=max(11,len(lines)*9)
-    y-=5
-    c.setFillColor(green);c.roundRect(margin,y-5,usable,16,2,stroke=0,fill=1)
-    c.setFillColor(white);c.setFont(bold,7)
-    c.drawString(margin+3,y+1,'No');c.drawString(margin+15,y+1,'Particulars')
-    y-=18
-    for idx,item in enumerate(d['items'],1):
-        desc,qty,rate,tax,amount,unit=item
-        lines=wrapped(desc,usable-18*mm,font,7)
-        c.setFillColor(black);c.setFont(font,7)
-        c.drawString(margin+3,y,str(idx))
-        for j,line in enumerate(lines):c.drawString(margin+13,y-j*10,line)
-        y-=len(lines)*10+3
-        # Numeric values are in an independent row, each within its own cell.
-        cols=[(margin+2*mm,margin+24*mm,'Qty: '+f'{qty:g} {unit}'),
-              (margin+25*mm,margin+46*mm,'Rate: '+f'{rate:,.2f}'),
-              (margin+47*mm,w-margin-2,'Amt: '+f'{amount:,.2f}')]
-        for left,right_edge,value in cols:
-            sz=6.5
-            while pdfmetrics.stringWidth(value,font,sz)>right_edge-left and sz>4.0:sz-=.25
-            if pdfmetrics.stringWidth(value,font,sz)>right_edge-left:
-                value=value.replace(': ',':')
-            c.setFont(font,sz);c.drawRightString(right_edge,y,value)
-        y-=17
-        c.setStrokeColor(HexColor('#D6DDD6') if not monochrome else black);c.setLineWidth(.3)
-        c.line(margin,y+6,w-margin,y+6)
-    y-=6
-    for idx,((label,value),lines) in enumerate(zip(d['amounts'],summary_lines)):
-        last=idx==len(d['amounts'])-1
-        rowheight=max(15,len(lines)*9+5)
-        if last:
-            c.setFillColor(green);c.roundRect(margin,y-rowheight+7,usable,rowheight+2,2,fill=1,stroke=0)
-        elif idx%2==0:
-            c.setFillColor(pale);c.roundRect(margin,y-rowheight+7,usable,rowheight+2,2,fill=1,stroke=0)
-        c.setFillColor(white if last else black)
-        c.setFont(bold if last else font,6.4)
-        for j,line in enumerate(lines):c.drawString(margin+3,y-j*9,line)
-        c.setFont(bold if last else font,7.0)
-        c.drawRightString(w-margin-3,y,('Rs. ' if value>=0 else '- Rs. ')+f'{abs(value):,.2f}')
-        y-=rowheight
-    y-=8;rule()
-    centered('CUSTOMER ACCOUNT SUMMARY',8,bold,green)
-    last_label,last_amt=d['amounts'][-1]
-    pending=last_amt if last_label!='AVAILABLE ADVANCE BALANCE' else 0
-    advance=last_amt if last_label=='AVAILABLE ADVANCE BALANCE' else 0
-    for label,amount in [('Pending Amount to Pay',pending),('Available Advance Amount',advance)]:
-        c.setFillColor(green);c.setFont(bold,6.7);c.drawString(margin+2,y,label)
-        c.setFillColor(black);c.setFont(font,6.7);c.drawRightString(w-margin-2,y,'Rs. '+f'{amount:,.2f}');y-=12
-    y-=4;rule()
-    centered('Thank you for your Business!',9,bold,green)
-    centered('AS COCONUT TRADERS',7,bold,gold)
-    c.save()
+        def measure(s):
+            return sum(run[-1] for run in runs(s,size,bold))
+        inset=3 if background else 1
+        start=margin+inset
+        end=width-start
+        space=end-start
+        if right is None:
+            columns=[(left,start,space,'center' if center else 'left')]
+        elif detail:
+            columns=[(left,start,47,'left'),(right,start+51,space-51,'left')]
+        else:
+            amount_width=min(space*.58,measure(right)+1)
+            columns=[(left,start,space-amount_width-5,'left'),(right,end-amount_width,amount_width,'right')]
+        line_height=size*1.35
+        count=1
+        for value,x,limit,align in columns:
+            lines=_receipt_wrap(value,limit,measure)
+            count=max(count,len(lines))
+            for n,line in enumerate(lines):
+                offset=x
+                if align=='right':offset+=limit-measure(line)
+                if align=='center':offset+=(limit-measure(line))/2
+                baseline=y+padding+size+n*line_height
+                for part,font,face,span in runs(line,size,bold):
+                    text_runs.append((offset,baseline,part,font,face,size,color))
+                    offset+=span
+        height=count*line_height+2*padding
+        if background:boxes.append((margin,y,usable,height,background))
+        y+=height
+
+    row(setting('shop_name') or 'AS COCONUT TRADERS',size=10,bold=True,color=green,center=True)
+    for key in ('phone','address','website','gstin'):
+        value=setting(key).strip()
+        if value:
+            row(('GSTIN  ' if key=='gstin' else '')+value,size=7.5 if key=='phone' else 7,
+                bold=key=='phone',center=True,padding=.25)
+    rule()
+    row('SALES BILL',d['number'],bold=True,color=green)
+    for label,value in [('Date',d['created'][:16].replace('T',' ')),('Customer',d['name']),
+                        ('Phone',d['phone']),('Address',d['address']),('GSTIN',d['gstin'])]:
+        if value:row(label,value,size=7.5,detail=True,bold=label=='Customer',padding=.5)
+    y+=4
+    row('ITEM','AMOUNT (Rs.)',size=7,bold=True,color=green,background=pale,padding=3)
+    for idx,(desc,qty,rate,tax,amount,unit) in enumerate(d['items'],1):
+        y+=3
+        row(f'{idx}. {desc}',f'{amount:,.2f}',bold=True)
+        quantity=f'{qty:,.6f}'.rstrip('0').rstrip('.')
+        row(f'{quantity} {unit}  x  {rate:,.2f}'+(f'  +  {tax:g}% GST' if tax else ''),size=7.5,color=muted)
+    rule()
+    for label,amount in d['amounts'][:-1]:
+        row(label,('- ' if amount<0 else '')+f'{abs(amount):,.2f}',bold=label=='Bill total')
+    y+=3
+    label,amount=d['amounts'][-1]
+    row(label,f'Rs. {amount:,.2f}',size=9,bold=True,color='#FFFFFF',background=green,padding=4)
+    y+=6
+    row('Thank you for your business!',size=8.5,bold=True,color=green,center=True)
+    height=y+3*mm
+    if output is None:
+        image=Image.new('RGB',(round(width*scale),round(height*scale)),'white')
+        draw=ImageDraw.Draw(image)
+        logo=logo.resize((round(lw*scale),round(lh*scale)),Image.Resampling.LANCZOS)
+        image.paste(logo,((image.width-logo.width)//2,round(top*scale)),logo)
+        for x,y,w,h,color in boxes:
+            draw.rectangle((round(x*scale),round(y*scale),round((x+w)*scale),round((y+h)*scale)),fill=color)
+        for x,y,part,font,face,size,color in text_runs:
+            draw.text((round(x*scale),round(y*scale)),part,font=font,anchor='ls',fill=color)
+        return image
+
+    pdf=Canvas(str(output),pagesize=(width,height),pageCompression=1)
+    pdf.setTitle((setting('shop_name') or 'AS COCONUT TRADERS')+' - '+d['number'])
+    pdf.drawImage(ImageReader(logo),(width-lw)/2,height-top-lh,width=lw,height=lh,mask='auto')
+    for x,y,w,h,color in boxes:
+        pdf.setFillColor(colors.HexColor(color))
+        pdf.rect(x,height-y-h,w,h,fill=1,stroke=0)
+    for x,y,part,font,face,size,color in text_runs:
+        if face:
+            pdf.setFont(face,size)
+            pdf.setFillColor(colors.HexColor(color))
+            pdf.drawString(x,height-y,part)
+        else:
+            left,asc,right,desc=font.getbbox(part,anchor='ls')
+            glyph=Image.new('RGBA',(max(1,right-left),max(1,desc-asc)))
+            ImageDraw.Draw(glyph).text((-left,-asc),part,font=font,anchor='ls',fill=color)
+            pdf.drawImage(ImageReader(glyph),x+left/scale,height-y-desc/scale,
+                          width=glyph.width/scale,height=glyph.height/scale,mask='auto')
+    pdf.save()
+
+def receipt_pdf_render(iid,output,monochrome=False):
+    _render_receipt(iid,output,monochrome)
 
 def save_invoice_pdf(iid, force=False):
     path=pdf_location(iid)
@@ -2667,160 +3042,14 @@ def save_invoice_pdf(iid, force=False):
         if temp_path.exists():temp_path.unlink()
 
 def premium_bill_image(iid):
-    """Premium green/gold receipt. PDF uses the same layout in monochrome."""
-    from PIL import Image, ImageDraw, ImageFont
-    import textwrap
-    d=receipt_data(iid)
-    W=900; pad=46; green='#06462E'; gold='#C89C27'; pale='#F0F6ED';ink='#18231C'
-    def ft(size,bold=False):
-        choices=['C:/Windows/Fonts/arialbd.ttf' if bold else 'C:/Windows/Fonts/arial.ttf',
-                 '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf' if bold else '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf']
-        for name in choices:
-            try:return ImageFont.truetype(name,size)
-            except OSError:pass
-        return ImageFont.load_default()
-    fsm=ft(14);f=ft(16);fb=ft(17,True);fh=ft(21,True);ftitle=ft(24,True)
-    items=d['items'];extra_lines=sum(max(1,(len(str(it[0]))+32)//33) for it in items)
-    H=1700+extra_lines*65+len(d['amounts'])*62
-    im=Image.new('RGB',(W,H),'white');dr=ImageDraw.Draw(im)
-    y=28
-    def center(t,y,font,color=ink):
-        b=dr.textbbox((0,0),str(t),font=font);dr.text(((W-(b[2]-b[0]))/2,y),str(t),font=font,fill=color)
-    def rule(y):dr.line((pad,y,W-pad,y),fill=gold,width=3)
-    # subtle premium double border, no background art that would spoil thermal printing
-    dr.rounded_rectangle((16,12,W-17,H-15),radius=16,outline=gold,width=4)
-    logo=receipt_logo()
-    if logo.is_file():
-        try:
-            l=Image.open(logo).convert('RGBA');l.thumbnail((210,95))
-            im.paste(l,((W-l.width)//2,y),l);y+=l.height+12
-        except Exception:pass
-    center('AS COCONUT TRADERS',y,ftitle,green);y+=34
-    center('COCONUT PURCHASE  •  SALES  •  WHOLESALE',y,fsm,green);y+=23
-    center(setting('phone') or '9361866945 / 7418989798',y,fb);y+=23
-    center(setting('website') or 'ascoconuttraders.in',y,fsm);y+=23
-    addr=setting('address') or ''
-    if addr:
-        for part in textwrap.wrap(addr,width=72)[:3]:center(part,y,fsm);y+=22
-    y+=10;rule(y);y+=20
-    dr.rounded_rectangle((295,y,605,y+38),radius=8,fill=green,outline=gold,width=2)
-    center('SALES BILL',y+6,fh,'white');y+=49
-    def detail(label,value):
-        nonlocal y
-        dr.text((pad+12,y),label,font=fb,fill=green)
-        val=str(value)
-        for j,line in enumerate(textwrap.wrap(val,width=58) or ['']):
-            dr.text((225,y+j*27),line,font=f,fill=ink)
-        y+=max(27,23*len(textwrap.wrap(val,width=58)))
-    detail('Bill No',d['number'])
-    detail('Date',d['created'][:16].replace('T',' '))
-    detail('Customer',d['name'])
-    if d['phone']:detail('Mobile',d['phone'])
-    if d['address']:detail('Address',d['address'])
-    y+=8
-    # Compact receipt: keep item name and numeric values on separate lines.
-    # This prevents collision even for long names and seven-digit amounts.
-    dr.rounded_rectangle((pad,y,W-pad,y+39),radius=6,fill=green)
-    dr.text((pad+15,y+10),'S.No',font=fb,fill='white')
-    dr.text((pad+110,y+10),'Particulars',font=fb,fill='white')
-    y+=49
-    def right(t,x,yy,font,color=ink):
-        b=dr.textbbox((0,0),str(t),font=font)
-        dr.text((x-(b[2]-b[0]),yy),str(t),font=font,fill=color)
-    for ix,(desc,qty,rate,tax,amt,unit) in enumerate(items,1):
-        # Product description occupies its own full-width row.
-        name_font=f
-        max_name_width=W-pad-18-(pad+110)
-        words=str(desc).split()
-        parts=[];line=''
-        for word in words:
-            trial=(line+' '+word).strip()
-            if dr.textbbox((0,0),trial,font=name_font)[2]<=max_name_width:
-                line=trial
-            else:
-                if line:parts.append(line)
-                line=word
-        if line:parts.append(line)
-        if not parts:parts=['']
-        dr.text((pad+18,y),str(ix),font=f,fill=ink)
-        for j,line in enumerate(parts):
-            dr.text((pad+110,y+j*34),line,font=name_font,fill=ink)
-        y+=len(parts)*27+6
-        # Dedicated quantity/rate/amount row with non-overlapping columns.
-        col_edges=(pad+260,pad+470,W-pad-10)
-        col_lefts=(pad+112,pad+272,pad+490)
-        values=(f'Qty: {qty:g} {unit}',f'Rate: {rate:,.2f}',f'Amount: {amt:,.2f}')
-        for value,left,edge in zip(values,col_lefts,col_edges):
-            vf=fsm
-            while dr.textbbox((0,0),value,font=vf)[2] > edge-left and vf.size>12:
-                vf=ft(vf.size-1)
-            # Long values wrap within their own allocated column.
-            if dr.textbbox((0,0),value,font=vf)[2]>edge-left:
-                value=value.replace(': ',':\n')
-            for line_no,segment in enumerate(value.split('\n')):
-                right(segment,edge,y+line_no*25,vf)
-        y+=46
-        dr.line((pad,y-8,W-pad,y-8),fill='#D4DED3',width=2)
-    y+=19
-    for ix,(label,amount) in enumerate(d['amounts']):
-        final=ix==len(d['amounts'])-1
-        if final:
-            dr.rounded_rectangle((pad,y-9,W-pad,y+54),radius=11,fill=green,outline=gold,width=3)
-        elif ix%2==0:dr.rounded_rectangle((pad,y-5,W-pad,y+43),radius=7,fill=pale)
-        color='white' if final else ink
-        label_text=label.title() if not final else label
-        label_font=fb if final else f
-        max_label_width=495 if final else 535
-        while dr.textbbox((0,0),label_text,font=label_font)[2]>max_label_width and label_font.size>15:
-            label_font=ft(label_font.size-1,final)
-        dr.text((pad+13,y+3),label_text,font=label_font,fill=color)
-        right('Rs. '+f'{amount:,.2f}',W-pad-12,y+3,fb if final else f,color)
-        y+=48 if final else 42
-    y+=15;rule(y);y+=15
-    center('CUSTOMER ACCOUNT SUMMARY',y,fb,green);y+=33
-    last_label,last_amt=d['amounts'][-1]
-    # Keep summary amounts in a dedicated right-aligned column.
-    # The general invoice metadata detail() starts values at x=225 and
-    # must NOT be reused here: long labels/large amounts collide.
-    def account_summary_row(label, amount):
-        nonlocal y
-        label_x = pad + 15
-        amount_right = W - pad - 18
-        amount_text = 'Rs. '+f'{amount:,.2f}'
-        label_font = fb
-        amount_font = fb
-        # Reserve a visible gutter between independently sized columns.
-        available_width = W - 2*pad - 44
-        label_width = int(available_width * 0.58)
-        amount_width = available_width - label_width
-        while (dr.textbbox((0,0),label,font=label_font)[2] > label_width
-               and label_font.size > 16):
-            label_font = ft(label_font.size-1,True)
-        while (dr.textbbox((0,0),amount_text,font=amount_font)[2] > amount_width
-               and amount_font.size > 16):
-            amount_font = ft(amount_font.size-1,True)
-        dr.rounded_rectangle((pad,y-7,W-pad,y+48),radius=7,fill=pale)
-        dr.text((label_x,y+6),label,font=label_font,fill=green)
-        right(amount_text,amount_right,y+6,amount_font,ink)
-        y+=56
-    if last_label=='AVAILABLE ADVANCE BALANCE':
-        account_summary_row('Available Advance',last_amt)
-        account_summary_row('Pending To Pay',0)
-    else:
-        account_summary_row('Pending To Pay',last_amt)
-        account_summary_row('Available Advance',0)
-    y+=14;rule(y);y+=25
-    center('Thank you for your Business!',y,fh,green);y+=45
-    center('AS COCONUT TRADERS',y,fb,gold);y+=35
-    # crop without leaving large empty receipt tail
-    return im.crop((0,0,W,min(H,y+32)))
+    return _render_receipt(iid)
 
 def whatsapp_bill_image(iid):
     """Temporary colour PNG; permanent invoice archive remains PDF only."""
     im=premium_bill_image(iid)
     out=Path(tempfile.gettempdir())/'AS_Coconut_Traders_WhatsApp'
     out.mkdir(parents=True,exist_ok=True)
-    path=out/(receipt_data(iid)['number'].replace('/','_')+'.png')
+    path=out/(safe_folder(receipt_data(iid)['number'])+'.png')
     im.save(path,format='PNG',optimize=True)
     return path
 
@@ -2828,15 +3057,36 @@ def open_pdf(path):
     if os.name=='nt':os.startfile(str(path))
     else:webbrowser.open(path.as_uri())
 
-def print_pdf(path, iid=None):
-    """Native vector black-and-white 80mm print, without altering colour PDF."""
-    if os.name!='nt':raise RuntimeError('Direct printing is supported on Windows only')
-    if iid is None:raise ValueError('Invoice ID required for thermal print')
+def thermal_pdf(iid):
+    """Build a temporary print copy without altering the original colour archive."""
     out=Path(tempfile.gettempdir())/'AS_Coconut_Traders_Thermal_Print'
     out.mkdir(parents=True,exist_ok=True)
-    target=out/(receipt_data(iid)['number'].replace('/','_')+'_BW_'+datetime.now().strftime('%Y%m%d%H%M%S%f')+'.pdf')
-    receipt_pdf_render(iid,target,monochrome=True)
-    os.startfile(str(target),'print')
+    prefix=safe_folder(receipt_data(iid)['number'])+'_BW_'
+    with tempfile.NamedTemporaryFile(dir=out,prefix=prefix,suffix='.pdf',delete=False) as temp:
+        target=Path(temp.name)
+    try:
+        receipt_pdf_render(iid,target,monochrome=True)
+        return target
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+
+def preview_thermal_pdf(iid):
+    try:open_pdf(thermal_pdf(iid))
+    except Exception as ex:messagebox.showerror('Print preview',str(ex))
+
+def print_pdf(path, iid=None):
+    """Print using the same monochrome layout as the 80 mm preview."""
+    if iid is None:raise ValueError('Invoice ID required for thermal print')
+    target=thermal_pdf(iid)
+    if os.name=='nt':
+        try:
+            os.startfile(str(target),'print')
+            return
+        except OSError:
+            pass  # Some Windows PDF viewers do not register a shell print action.
+    open_pdf(target)
+    messagebox.showinfo('Print from PDF','Direct printing is unavailable. In the PDF viewer, select Print, 80 mm paper and Actual size.')
 
 def open_selected_pdf():
     sel=history_tree.selection()
@@ -2856,33 +3106,7 @@ def print_selected_pdf():
     except Exception as ex:messagebox.showerror('Print error',str(ex))
 
 def print_invoice(iid):
-    inv=con.execute('SELECT i.number,i.created,COALESCE(c.name,"Walk-in Customer"),COALESCE(c.phone,""),COALESCE(c.address,""),COALESCE(c.gstin,""),i.subtotal,i.tax_total,i.total,i.paid FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?',(iid,)).fetchone()
-    if not inv:return
-    number,date,name,phone,address,gstin,sub,tax,total,paid=inv
-    items=invoice_items_with_units(iid)
-    trs=''.join('<tr>'+''.join('<td>'+html.escape(str(v))+'</td>' for v in (n,f'{q:g} {unit}',f'{r:.2f}',f'{t:.2f}%',f'{a:.2f}'))+'</tr>' for n,q,r,t,a,unit in items)
-    logo=Path(setting('logo_path'))
-    logo_html=''
-    if logo.is_file() and logo.suffix.lower()=='.png':
-        logo_html='<img class="logo" alt="Shop logo" src="data:image/png;base64,'+base64.b64encode(logo.read_bytes()).decode('ascii')+'">'
-    shop=html.escape(setting('shop_name'))
-    shop_phone=html.escape(setting('phone'))
-    shop_address=html.escape(setting('address')).replace('\n','<br>')
-    shop_site=html.escape(setting('website'))
-    shop_email=html.escape(setting('email'))
-    shop_gstin=html.escape(setting('gstin'))
-    gst_line=f'<div><b>GSTIN:</b> {shop_gstin}</div>' if shop_gstin else ''
-    tax_note='Tax classification and invoice compliance must be verified before statutory use.'
-    doc=f'''<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(number)}</title>
-    <style>@page{{size:A4;margin:14mm}}body{{font-family:Arial,sans-serif;max-width:850px;margin:22px auto;color:#24312b;font-size:13px}}.head{{display:flex;align-items:center;gap:18px;border-bottom:3px solid #b89136;padding-bottom:15px}}.logo{{width:135px;max-height:105px;object-fit:contain}}h1{{color:#17613b;margin:0 0 6px;font-size:25px}}.info{{line-height:1.6}}h2{{text-align:center;font-size:17px;margin:20px 0}}table{{width:100%;border-collapse:collapse;margin-top:15px}}td,th{{border:1px solid #aaa;padding:9px;text-align:left}}th{{background:#e8f3ec}}.right{{text-align:right}}.footer{{border-top:1px solid #ddd;margin-top:32px;padding-top:12px}}button{{padding:10px 16px}}body::before{{content:"AS COCONUT TRADERS";position:fixed;top:46%;left:50%;transform:translate(-50%,-50%) rotate(-43deg);font-size:54px;font-weight:bold;color:rgba(11,101,69,.10);white-space:nowrap;pointer-events:none;z-index:-1}}@media print{{button{{display:none}}body{{margin:0}}}}</style></head><body>
-    <div class="head">{logo_html}<div class="info"><h1>{shop}</h1><div>{shop_address}</div><div><b>Phone:</b> {shop_phone}</div><div><b>Email:</b> {shop_email}</div><div><b>Website:</b> {shop_site}</div>{gst_line}</div></div>
-    <h2>SALES BILL</h2><p><b>Invoice:</b> {html.escape(number)}<br><b>Date:</b> {html.escape(date[:19].replace('T',' '))}<br><b>Customer:</b> {html.escape(name)}<br><b>Phone:</b> {html.escape(phone)}<br><b>Address:</b> {html.escape(address)}<br><b>Customer GSTIN:</b> {html.escape(gstin)}</p>
-    <table><tr><th>Item</th><th>Qty</th><th>Rate (INR)</th><th>Tax</th><th>Total (INR)</th></tr>{trs}</table>
-    <p class="right">Subtotal: INR {sub:,.2f}<br>Tax: INR {tax:,.2f}<br><b>Grand Total: INR {total:,.2f}</b><br>Received: INR {paid:,.2f}<br><b>Invoice Balance: INR {total-paid:,.2f}</b></p>
-    <div class="footer">Thank you for your business.<br><small>{tax_note}</small></div><button onclick="window.print()">Print / Save as PDF</button></body></html>'''
-
-    folder=DATA/'invoices';folder.mkdir(exist_ok=True)
-    path=folder/(number.replace('/','_')+'.html');path.write_text(doc,encoding='utf-8');webbrowser.open(path.as_uri())
+    preview_thermal_pdf(iid)
 
 def share_invoice_whatsapp(iid):
     """Create a colour PNG and open the customer's WhatsApp chat for manual attachment."""
@@ -2942,7 +3166,7 @@ def recycle_invoice(iid):
                     (iid,inv[1],name[0] if name else 'Walk-in Customer',now.isoformat(timespec='seconds'),(now+timedelta(days=30)).isoformat(timespec='seconds'),payload,str(original),str(trashed) if original.is_file() else ''))
         for item in items:
             if item[2] is not None:
-                con.execute('UPDATE products SET stock=stock+? WHERE id=?',(item[4],item[2]))
+                revise_stock('sale',item[0],item[2],-item[4])
         con.execute('DELETE FROM payments WHERE invoice_id=?',(iid,))
         if linked_advances:
             con.executemany('DELETE FROM customer_payments WHERE id=?',[(a[0],) for a in linked_advances])
@@ -2958,25 +3182,25 @@ def restore_invoice(iid):
     data=json.loads(record[0]);inv=data['invoice']
     if con.execute('SELECT 1 FROM invoices WHERE id=? OR number=?',(iid,inv[1])).fetchone():
         raise ValueError('An invoice with this ID or number already exists; restore cancelled')
-    for item in data['items']:
-        if item[2] is not None:
-            product=con.execute('SELECT stock FROM products WHERE id=?',(item[2],)).fetchone()
-            if not product:raise ValueError('A product used in this bill no longer exists; restore cancelled')
-            if product[0]+0.0001<item[4]:
-                raise ValueError('Insufficient current stock to restore this invoice. Adjust stock first.')
+    def restore_child(table,row):
+        # SQLite can reuse child IDs when the latest invoice is archived.
+        # Keep a free ID or have SQLite allocate a fresh one on conflict.
+        if con.execute(f'SELECT 1 FROM {table} WHERE id=?',(row[0],)).fetchone():
+            row=[None,*row[1:]]
+        return con.execute(f'INSERT INTO {table} VALUES('+','.join('?'*len(row))+')',row).lastrowid
+
     with con:
+        if len(inv)==9:inv=[*inv,0,0]  # Archives saved before opening balances.
         con.execute('INSERT INTO invoices VALUES('+','.join('?'*len(inv))+')',inv)
         for item in data['items']:
-            con.execute('INSERT INTO invoice_items VALUES('+','.join('?'*len(item))+')',item)
+            item_id=restore_child('invoice_items',item)
             if item[2] is not None:
-                con.execute('UPDATE products SET stock=stock-? WHERE id=?',(item[4],item[2]))
+                # Check and deduct per line atomically, including repeated products.
+                post_sale_stock(item_id,item[2],item[4],inv[3])
         for payment in data['payments']:
-            con.execute('INSERT INTO payments VALUES('+','.join('?'*len(payment))+')',payment)
+            restore_child('payments',payment)
         for advance_payment in data.get('linked_advances',[]):
-            # Do not overwrite another payment if a legacy DB reused the ID.
-            if con.execute('SELECT 1 FROM customer_payments WHERE id=?',(advance_payment[0],)).fetchone():
-                raise ValueError('Advance payment ID already exists; restore cancelled to protect data')
-            con.execute('INSERT INTO customer_payments VALUES('+','.join('?'*len(advance_payment))+')',advance_payment)
+            restore_child('customer_payments',advance_payment)
         con.execute('DELETE FROM deleted_invoices WHERE invoice_id=?',(iid,))
     if record[2] and Path(record[2]).is_file():
         try:
@@ -3040,9 +3264,9 @@ def delete_history_invoice():
         return messagebox.showerror('Selection changed','Some selected invoices no longer exist. Refresh and select again.')
     total=sum(float(r[2]) for r in records)
     if not messagebox.askyesno('Move multiple bills to Recycle Bin',
-        f'Selected invoices: {len(records)}\\nTotal invoice value: {money(total)}\\n\\n'
-        'Move ALL selected bills to the 30-day Recycle Bin?\\n'
-        'This reverses the associated stock, invoice payments and linked advances.\\n'
+        f'Selected invoices: {len(records)}\nTotal invoice value: {money(total)}\n\n'
+        'Move ALL selected bills to the 30-day Recycle Bin?\n'
+        'This reverses the associated stock, invoice payments and linked advances.\n'
         'You can restore each invoice from Recycle Bin.'):
         return
     completed=[]
@@ -3051,8 +3275,7 @@ def delete_history_invoice():
         backup_dir=DATA/'Backups'
         backup_dir.mkdir(parents=True,exist_ok=True)
         backup_path=backup_dir/('Before_Multi_Bill_Delete_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
-        with sqlite3.connect(str(backup_path)) as backup_con:
-            con.backup(backup_con)
+        verified_backup(backup_path)
         for iid in ids:
             recycle_invoice(iid)
             completed.append(iid)
@@ -3060,13 +3283,13 @@ def delete_history_invoice():
         refresh_all()
         refresh_recycle()
         return messagebox.showerror('Bulk delete interrupted',
-            f'Moved {len(completed)} of {len(ids)} bills to Recycle Bin.\\n'
-            f'Other bills were not deleted.\\n\\nError: {ex}\\n\\n'
+            f'Moved {len(completed)} of {len(ids)} bills to Recycle Bin.\n'
+            f'Other bills were not deleted.\n\nError: {ex}\n\n'
             f'Pre-delete database backup: {backup_path if "backup_path" in locals() else "Not created"}')
     refresh_all()
     refresh_recycle()
     messagebox.showinfo('Bulk delete complete',
-        f'{len(completed)} selected bills moved to Recycle Bin.\\n'
+        f'{len(completed)} selected bills moved to Recycle Bin.\n'
         f'Pre-delete database backup: {backup_path}')
 
 def delete_dashboard_invoice():
@@ -3122,10 +3345,7 @@ def automatic_backup(force=False):
     dest=BACKUP_DIR/f'ASCT_{day}.db'
     if dest.exists() and not force:return dest
     if force:dest=BACKUP_DIR/f'ASCT_{datetime.now():%Y%m%d_%H%M%S_%f}.db'
-    target=sqlite3.connect(str(dest))
-    try:con.backup(target)
-    finally:target.close()
-    return dest
+    return verified_backup(dest)
 try:automatic_backup()
 except Exception as backup_error:
     root.after(500,lambda error=str(backup_error):messagebox.showwarning('Automatic backup failed',error))
@@ -3173,8 +3393,10 @@ def edit_bill_cell(event):
                     other = sum(r['qty'] for i, r in enumerate(cart) if i != index and r['pid'] == record['pid'])
                     if value + other > available + 1e-8:
                         raise ValueError(f'Insufficient stock: {available:g} available')
-                record[key] = value
-                record['total'] = round(record['qty'] * record['rate'] * (1 + record['tax'] / 100), 2)
+                if value<=0:raise ValueError('Enter a positive quantity and rate.')
+                updated={**record,key:value}
+                updated['total']=line_amount(updated['qty'],updated['rate'],updated['tax'])
+                record.update(updated)
             except ValueError as ex:
                 messagebox.showerror('Edit item', str(ex), parent=root)
                 if editor.winfo_exists():
@@ -3205,7 +3427,6 @@ def edit_bill_cell(event):
     editor.bind('<Escape>', on_escape)
     editor.bind('<FocusOut>', on_focus_out)
 cart_tree.bind('<Double-1>', edit_bill_cell)
-ttk.Label(top,text='Tip: Double-click Qty or Rate below; Enter saves, Esc cancels.',foreground=GREEN).grid(row=3,column=4,columnspan=3,sticky='w')
 
 def edit_stock_cell(event):
     item=product_tree.identify_row(event.y)
@@ -3245,47 +3466,81 @@ def edit_stock_cell(event):
     dialog.bind('<Return>',lambda e:apply());dialog.bind('<Escape>',lambda e:dialog.destroy())
 product_tree.bind('<Double-1>',edit_stock_cell)
 
-# Fast customer filtering, while keeping actual customer IDs in the displayed values.
-customer_search=tk.StringVar()
-search_bar=ttk.Frame(top);search_bar.grid(row=0,column=4,columnspan=3,sticky='w',padx=8)
-ttk.Label(search_bar,text='Find Customer:').pack(side='left')
-ttk.Entry(search_bar,textvariable=customer_search,width=22).pack(side='left',padx=4)
 def filter_bill_customers(*_):
     term=customer_search.get().strip().casefold()
     choices=rows('SELECT id,name,COALESCE(phone,"") FROM customers ORDER BY name')
-    bill_customer.configure(values=[f'{cid} | {name}' for cid,name,phone in choices if term in name.casefold() or term in phone.casefold()])
-customer_search.trace_add('write',filter_bill_customers)
+    matches=[f'{cid} | {name}' for cid,name,phone in choices if term in name.casefold() or term in phone.casefold()]
+    bill_customer.configure(values=['Walk-in']+matches)
+    if term and bill_customer.get() not in matches:bill_customer.set('')
+    if not term and not bill_customer.get():bill_customer.set('Walk-in')
+    refresh_account_preview()
 
-# Unsaved bill drafts: file is local and never changes sales/stock until Save Bill.
+def choose_bill_match(event):
+    choices=bill_customer['values']
+    if len(choices)==2:
+        bill_customer.set(choices[1])
+        refresh_account_preview()
+        bill_product.focus_set()
+    else:
+        bill_customer.focus_set()
+        bill_customer.event_generate('<Down>')
+customer_search.trace_add('write',filter_bill_customers)
+bill_search.bind('<Return>',choose_bill_match)
+
 DRAFT_FILE=DATA/'current_bill_draft.json'
+active_draft=None
 def save_bill_draft():
-    payload={'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),'paid':bill_paid.get(),'cart':cart,'saved':datetime.now().isoformat(timespec='seconds')}
-    tmp=DRAFT_FILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
-    tmp.replace(DRAFT_FILE)
-    messagebox.showinfo('Draft saved','Bill draft saved locally. Stock and customer balances have not changed.')
+    global active_draft
+    try:
+        editor=_active_cart_editor.get('finish')
+        if editor and not editor():return
+        validate_cart(cart)
+        currency(paid_text.get() or '0')
+        if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
+        if DRAFT_FILE.exists() and not messagebox.askyesno('Replace draft','Replace the saved draft with this bill?'):return
+        payload={'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),
+                 'paid':bill_paid.get(),'cart':cart,'saved':datetime.now().isoformat(timespec='microseconds')}
+        tmp=DRAFT_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+        tmp.replace(DRAFT_FILE)
+        active_draft=payload['saved']
+        messagebox.showinfo('Draft saved','Bill saved locally. Stock and balances are unchanged.')
+        return True
+    except (ValueError,OSError,sqlite3.Error) as ex:
+        messagebox.showerror('Draft error',str(ex))
+
 def resume_bill_draft():
+    global active_draft
     if not DRAFT_FILE.exists():return messagebox.showinfo('Draft','No saved draft found.')
-    if cart and not messagebox.askyesno('Resume draft','Replace the current unsaved bill items with saved draft?'):return
+    if cart and not messagebox.askyesno('Resume draft','Replace the current unsaved bill with the saved draft?'):return
     try:
         data=json.loads(DRAFT_FILE.read_text(encoding='utf-8'))
-        draft=data.get('cart',[])
-        for x in draft:
-            r=con.execute('SELECT name,stock,active FROM products WHERE id=?',(x['pid'],)).fetchone()
-            if not r or not r[2]:raise ValueError('Draft product is no longer available: '+x['name'])
-            if sum(y['qty'] for y in draft if y['pid']==x['pid'])>r[1]+1e-8:raise ValueError('Stock is insufficient for draft: '+x['name'])
-        cart.clear();cart.extend(draft)
+        if not isinstance(data,dict):raise ValueError('Invalid draft file.')
+        draft=data['cart']
+        validate_cart(draft)
         cid=data.get('customer_id')
+        customer='Walk-in'
         if cid:
             r=con.execute('SELECT name FROM customers WHERE id=?',(cid,)).fetchone()
-            if r:bill_customer.set(f'{cid} | {r[0]}')
-        bill_method.set(data.get('method','Cash'))
-        bill_paid.delete(0,'end');bill_paid.insert(0,str(data.get('paid','0')))
-        render_cart();messagebox.showinfo('Draft resumed','Review rates and quantities before saving.')
-    except (ValueError,KeyError,TypeError,sqlite3.Error) as ex:messagebox.showerror('Draft error',str(ex))
+            if not r:raise ValueError('The customer in this draft no longer exists.')
+            customer=f'{cid} | {r[0]}'
+        method=data.get('method','Cash')
+        if method not in bill_method['values']:raise ValueError('Unknown payment method.')
+        amount=currency(data.get('paid') or '0')
+        editor=_active_cart_editor.get('finish')
+        if editor:editor(save=False)
+        cart[:]=draft
+        customer_search.set('')
+        bill_customer.set(customer)
+        bill_method.set(method)
+        paid_text.set(str(amount))
+        active_draft=data.get('saved')
+        render_cart()
+        messagebox.showinfo('Draft resumed','Review rates and quantities before saving.')
+    except (OSError,ValueError,KeyError,TypeError,OverflowError,sqlite3.Error) as ex:messagebox.showerror('Draft error',str(ex))
 
 def save_and_print():
-    iid=create_invoice()
+    iid=create_invoice(open_output=False)
     if iid is not None:
         try:print_pdf(existing_or_rebuilt_pdf(iid),iid)
         except Exception as ex:messagebox.showwarning('Bill saved; print failed',str(ex))
@@ -3294,10 +3549,16 @@ def share_last_bill_quick():
     if last_saved_invoice_id is None:
         return messagebox.showinfo('WhatsApp','Save a bill first, then share its colour image.')
     share_invoice_whatsapp(last_saved_invoice_id)
-ttk.Button(bottom,text='WHATSAPP LAST BILL',command=share_last_bill_quick).pack(side='right',padx=4)
-ttk.Button(bottom,text='SAVE + PRINT',command=save_and_print).pack(side='right',padx=4)
-ttk.Button(bottom,text='SAVE DRAFT',command=save_bill_draft).pack(side='right',padx=4)
-ttk.Button(bottom,text='RESUME DRAFT',command=resume_bill_draft).pack(side='right',padx=4)
+ttk.Button(bottom,text='Save draft',style='Soft.TButton',command=save_bill_draft).pack(side='left')
+ttk.Button(bottom,text='Resume draft',style='Soft.TButton',command=resume_bill_draft).pack(side='left',padx=5)
+ttk.Button(bottom,text='Save + print',command=save_and_print).pack(side='right')
+ttk.Button(bottom,text='Save + open PDF',style='Accent.TButton',command=create_invoice).pack(side='right',padx=6)
+last_actions=ttk.Frame(tabs['New Bill'])
+last_actions.pack(fill='x',padx=10,pady=(3,10))
+last_bill_text=tk.StringVar(value='Last saved bill')
+ttk.Label(last_actions,textvariable=last_bill_text,foreground=MUTED).pack(side='left')
+ttk.Button(last_actions,text='Print last bill',style='Soft.TButton',command=print_last_saved_bill).pack(side='right')
+ttk.Button(last_actions,text='WhatsApp last bill',style='Soft.TButton',command=share_last_bill_quick).pack(side='right',padx=6)
 
 # Payment shortcut: open the existing customer ledger rather than duplicating payment logic.
 def quick_customer_payment():
@@ -3305,11 +3566,9 @@ def quick_customer_payment():
     if not cid:return messagebox.showinfo('Select customer','Select a customer in New Bill first.')
     r=con.execute('SELECT name FROM customers WHERE id=?',(cid,)).fetchone()
     if not r:return
-    nb.select(tabs['Customer Ledger'])
+    nb.select(tab_pages['Customer Ledger'])
     ledger_customer.set(f'{cid} | {r[0]}')
     refresh_ledger();refresh_account_payment_history();ledger_amount.focus_set()
-ttk.Button(top,text='RECEIVE CUSTOMER PAYMENT',command=quick_customer_payment).grid(row=4,column=0,columnspan=3,sticky='w',pady=5)
-
 # Low stock thresholds are UI-only alerts; they do not alter inventory.
 low_stock_bar=ttk.Frame(tabs['Products & Stock']);low_stock_bar.pack(fill='x',padx=10,pady=3)
 low_stock_text=tk.StringVar()
@@ -3328,26 +3587,56 @@ ttk.Button(low_stock_bar,text='CHECK LOW STOCK',command=show_low_stock).pack(sid
 # Daily closing report: sales, cash collection, expenses, and inventory movements.
 closing_frame=ttk.LabelFrame(tabs['Reports & Backup'],text='Daily Closing Report',padding=8)
 closing_frame.pack(fill='x',padx=10,pady=6)
-closing_date=tk.StringVar(value=datetime.now().strftime('%Y-%m-%d'))
+def closing_now():
+    from datetime import timezone
+    return datetime.now(timezone(timedelta(hours=5,minutes=30)))
+
+def selected_closing_day():
+    try:
+        return datetime.strptime(closing_date.get().strip(),'%Y-%m-%d').date().isoformat()
+    except ValueError:
+        raise ValueError('Enter a valid closing date in YYYY-MM-DD format.') from None
+
+closing_date=tk.StringVar(value=closing_now().date().isoformat())
 ttk.Label(closing_frame,text='Date YYYY-MM-DD').pack(side='left',padx=5)
 ttk.Entry(closing_frame,textvariable=closing_date,width=15).pack(side='left')
+
+def daily_closing_totals(day):
+    # invoices.paid is a running balance. Payment rows already include the
+    # amount collected at the counter, and are dated on the day of receipt.
+    sales,bills=con.execute('SELECT COALESCE(SUM(total),0),COUNT(*) FROM invoices WHERE substr(created,1,10)=?',(day,)).fetchone()
+    purchase,initial=con.execute('SELECT COALESCE(SUM(amount),0),COALESCE(SUM(paid),0) FROM purchases WHERE substr(created,1,10)=?',(day,)).fetchone()
+    def amount(table):
+        return con.execute(f'SELECT COALESCE(SUM(amount),0) FROM {table} WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
+    invoice=amount('payments')
+    account=amount('customer_payments')
+    supplier=initial+amount('supplier_payments')
+    expenses=amount('expenses')
+    return {'Bills':bills, 'Sales':sales, 'Invoice payments':invoice,
+            'Customer account receipts':account, 'Total collection':invoice+account,
+            'Purchases':purchase, 'Supplier payments':supplier, 'Expenses':expenses,
+            'Net receipts less supplier payments and expenses':invoice+account-supplier-expenses}
+
 def closing_report():
-    try:day=datetime.strptime(closing_date.get().strip(),'%Y-%m-%d').strftime('%Y-%m-%d')
-    except ValueError:return messagebox.showerror('Date','Use YYYY-MM-DD')
-    sales=con.execute('SELECT COALESCE(SUM(total),0) FROM invoices WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    paid=con.execute('SELECT COALESCE(SUM(amount),0) FROM payments WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    account=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    stock=stock_register_rows(day)
-    messagebox.showinfo('Daily closing '+day,f'Sales: {money(sales)}\nInvoice payments: {money(paid)}\nAccount receipts: {money(account)}\nExpenses: {money(expenses)}\nNet cash receipts less expenses: {money(paid+account-expenses)}\n\nStock IN / OUT by product: see Daily Stock Register.\nNote: this is cash movement, NOT net profit.')
-    if messagebox.askyesno('Export closing report','Export daily closing and product stock as CSV?'):
-        dest=filedialog.asksaveasfilename(defaultextension='.csv',initialfile=f'ASCT_Closing_{day}.csv',filetypes=[('CSV','*.csv')])
-        if dest:
-            with open(dest,'w',newline='',encoding='utf-8-sig') as fp:
-                writer=csv.writer(fp)
-                for label,val in [('Date',day),('Sales',sales),('Invoice payments',paid),('Customer account receipts',account),('Expenses',expenses),('Net cash less expenses',paid+account-expenses)]:writer.writerow([label,val])
-                writer.writerow([]);writer.writerow(['Product','Unit','Opening','Stock IN','Stock OUT','Closing'])
-                writer.writerows(stock)
+    try:
+        day=selected_closing_day()
+        automatic_backup(force=True)
+        summary=daily_closing_totals(day)
+        stock=stock_register_rows(day)
+        details='\n'.join(f'{key}   {money(value)}' for key,value in summary.items() if key!='Bills')
+        messagebox.showinfo('Daily closing '+day,f"{summary['Bills']} bills\n{details}\n\nIncludes all payment methods. Net receipts are separate from profit.")
+        if messagebox.askyesno('Export closing report','Export daily closing and product stock as CSV?'):
+            dest=filedialog.asksaveasfilename(defaultextension='.csv',initialfile=f'ASCT_Closing_{day}.csv',filetypes=[('CSV','*.csv')])
+            if dest:
+                with open(dest,'w',newline='',encoding='utf-8-sig') as fp:
+                    writer=csv.writer(fp)
+                    writer.writerow(['Date',day])
+                    writer.writerows((label,round(val,2)) for label,val in summary.items())
+                    writer.writerow([])
+                    writer.writerow(['Product','Unit','Opening','Stock IN','Stock OUT','Closing'])
+                    writer.writerows(stock)
+    except (ValueError,OSError,RuntimeError,sqlite3.Error) as exc:
+        messagebox.showerror('Daily closing failed',str(exc))
 ttk.Button(closing_frame,text='VIEW / EXPORT DAILY CLOSING',command=closing_report).pack(side='left',padx=9)
 
 # V61: Owner-only daily close. Never modifies financial or inventory records.
@@ -3359,176 +3648,213 @@ def v63_amount(value):
     return 'Rs '+format(float(value or 0),',.2f')
 
 def v63_quantity(value):
-    return format(float(value or 0),'.3f').rstrip('0').rstrip('.') or '0'
+    return format(float(value or 0),'.4f').rstrip('0').rstrip('.') or '0'
 
 def v63_report(day):
-    # Read-only report. Keep all product quantities in their own units.
-    datetime.strptime(day,'%Y-%m-%d')
-    sales,bills=con.execute('SELECT COALESCE(SUM(total),0),COUNT(*) FROM invoices WHERE substr(created,1,10)=?',(day,)).fetchone()
-    purchase=con.execute('SELECT COALESCE(SUM(amount),0) FROM purchases WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    initial=con.execute('SELECT COALESCE(SUM(paid),0) FROM invoices WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    receipts=con.execute('SELECT COALESCE(SUM(amount),0) FROM payments WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    account=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE substr(created,1,10)=?',(day,)).fetchone()[0]
-    sections=[['🌴 AS COCONUT TRADERS | '+day,'DAILY BUSINESS CLOSING REPORT (OWNER ONLY)','Report date: '+day,'Prepared at: '+datetime.now().strftime('%I:%M %p')]]
-    cust=['1. CUSTOMER-WISE SALES / PAYMENTS']
-    for cid,name in con.execute('SELECT id,name FROM customers ORDER BY name').fetchall():
-        items=con.execute('''SELECT ii.description,SUM(ii.qty),SUM(ii.line_total),p.unit FROM invoice_items ii
-          JOIN invoices i ON i.id=ii.invoice_id LEFT JOIN products p ON p.id=ii.product_id
-          WHERE i.customer_id=? AND substr(i.created,1,10)=?
-          GROUP BY ii.description,p.unit ORDER BY ii.description''',(cid,day)).fetchall()
-        todays_bills=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0) FROM invoices WHERE customer_id=? AND substr(created,1,10)=?',(cid,day)).fetchone()
-        extra=con.execute('''SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN invoices i ON i.id=p.invoice_id
-          WHERE i.customer_id=? AND substr(p.created,1,10)=?''',(cid,day)).fetchone()[0]
-        extra+=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE customer_id=? AND substr(created,1,10)=?',(cid,day)).fetchone()[0]
-        if not items and not extra and not todays_bills[0]:continue
-        cust.append(str(name)+': '+('; '.join(str(n)+' '+v63_quantity(q)+' '+str(u or '')+' '+v63_amount(amt) for n,q,amt,u in items) if items else 'No sales'))
-        cust.append('  Bill '+v63_amount(todays_bills[0])+' | Collected '+v63_amount(todays_bills[1]+extra))
-    if len(cust)==1:cust.append('No customer activity')
-    sections.append(cust)
-    received=['2. PURCHASES / SUPPLIERS']
-    for supplier,name,unit,qty,amount in con.execute('''SELECT p.supplier,pr.name,pr.unit,SUM(p.qty),SUM(p.amount)
-       FROM purchases p JOIN products pr ON pr.id=p.product_id WHERE substr(p.created,1,10)=?
-       GROUP BY p.supplier,pr.name,pr.unit ORDER BY pr.name,p.supplier''',(day,)).fetchall():
-        received.append(str(name)+' '+v63_quantity(qty)+' '+str(unit)+' '+v63_amount(amount)+' ('+str(supplier or 'Supplier not set')+')')
-    if len(received)==1:received.append('No purchases')
-    sections.append(received)
-    # V65: Human-readable stock movement summary. No database writes.
-    # "Added" is the register's movement total, not necessarily purchases.
-    stock=['3. PRODUCT-WISE STOCK (Kg / Nos shown separately)']
-    alerts=[]
-    register=stock_register_rows(day)
-    for name,unit,opening,stock_in,stock_out,closing in register:
-        if all(abs(float(x))<0.0001 for x in (opening,stock_in,stock_out,closing)):
-            continue  # Hide inactive zero-movement lines only in WhatsApp report.
-        unit_label=str(unit or '').strip()
-        stock.append(str(name)+' | Balance '+v63_quantity(closing)+' '+unit_label)
-        details=[]
-        if abs(opening)>0.0001:details.append('Open '+v63_quantity(opening))
-        if abs(stock_in)>0.0001:details.append('Added '+v63_quantity(stock_in))
-        if abs(stock_out)>0.0001:details.append('Sold/Out '+v63_quantity(stock_out))
-        if details:stock.append('  '+ ' | '.join(details)+' ('+unit_label+')')
-        if closing < -0.0001:alerts.append('Negative stock: '+str(name))
-        if day==datetime.now().strftime('%Y-%m-%d'):
-            live=con.execute('SELECT stock FROM products WHERE name=?',(name,)).fetchone()
-            if live and abs(float(live[0])-float(closing))>0.01:alerts.append('Stock mismatch: '+str(name))
-    if len(stock)==1:stock.append('No stock movement or balance recorded')
-    stock.append('Added = purchases + manual stock entries/adjustments (where applicable)')
-    sections.append(stock)
-    balances=['4. CUSTOMER PENDING / ADVANCE']
+    if datetime.strptime(day,'%Y-%m-%d').date().isoformat()!=day:
+        raise ValueError('Use a date in YYYY-MM-DD format.')
+    totals=daily_closing_totals(day)
+    sections=[['🌴 AS COCONUT TRADERS | '+day,'DAILY BUSINESS CLOSING REPORT (OWNER ONLY)']]
+    sections.append([f"{totals['Bills']} bills | Sales {v63_amount(totals['Sales'])}",
+        'Invoice payments '+v63_amount(totals['Invoice payments'])+' | Account receipts '+v63_amount(totals['Customer account receipts']),
+        'Total recorded collection '+v63_amount(totals['Total collection']),
+        'Purchases '+v63_amount(totals['Purchases'])+' | Supplier payments '+v63_amount(totals['Supplier payments']),
+        'Expenses '+v63_amount(totals['Expenses'])])
+    methods=rows('''SELECT COALESCE(NULLIF(TRIM(method),''),'Unspecified') AS mode,SUM(amount)
+        FROM (SELECT method,amount FROM payments WHERE substr(created,1,10)=?
+              UNION ALL SELECT method,amount FROM customer_payments WHERE substr(created,1,10)=?)
+        GROUP BY mode ORDER BY mode''',(day,day))
+    if methods:
+        sections[1].append(' | '.join(f'{mode} {v63_amount(amount)}' for mode,amount in methods))
+
+    # Historical balances include the account opening and only events up to
+    # the requested day, even if an invoice has since been paid in full.
+    customer_rows=rows('''WITH events(cid,dt,sale,receipt,opening) AS (
+          SELECT customer_id,substr(created,1,10),total,0,0 FROM invoices
+          UNION ALL SELECT i.customer_id,substr(p.created,1,10),0,p.amount,0
+            FROM payments p JOIN invoices i ON i.id=p.invoice_id
+          UNION ALL SELECT customer_id,substr(created,1,10),0,amount,0 FROM customer_payments
+          UNION ALL SELECT customer_id,'',0,0,amount FROM customer_opening_balances
+        )
+        SELECT cid,COALESCE(c.name,'Walk-in'),
+          SUM(CASE WHEN dt=? THEN sale ELSE 0 END),
+          SUM(CASE WHEN dt=? THEN receipt ELSE 0 END),
+          ROUND(SUM(opening+sale-receipt),2)
+        FROM events LEFT JOIN customers c ON c.id=cid
+        WHERE dt<=? GROUP BY cid ORDER BY c.name COLLATE NOCASE,cid''',(day,day,day))
+
+    by_customer={}
+    products={}
+    for cid,name,unit,qty,amount in rows('''SELECT i.customer_id,ii.description,
+          COALESCE(p.unit,''),SUM(ii.qty),SUM(ii.line_total)
+        FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
+        LEFT JOIN products p ON p.id=ii.product_id WHERE substr(i.created,1,10)=?
+        GROUP BY i.customer_id,ii.description,p.unit ORDER BY ii.description,p.unit,i.customer_id''',(day,)):
+        by_customer.setdefault(cid,[]).append(f'  {name} {v63_quantity(qty)} {unit}  {v63_amount(amount)}')
+        old_qty,old_amount=products.get((name,unit),(0,0))
+        products[name,unit]=(old_qty+qty,old_amount+amount)
+
+    customers=['1. CUSTOMER SALES AND RECEIPTS']
+    balances=['2. CUSTOMER PENDING AND ADVANCES']
     total_due=total_adv=0
-    for cid,name in con.execute('SELECT id,name FROM customers ORDER BY name').fetchall():
-        due,adv=customer_account_position(cid)
-        total_due+=due;total_adv+=adv
-        if due>0.005:balances.append(str(name)+' pending '+v63_amount(due))
-        if adv>0.005:balances.append(str(name)+' advance '+v63_amount(adv))
-    if len(balances)==1:balances.append('No pending / advance')
-    sections.append(balances)
-    sections.append(['5. DAILY BUSINESS SUMMARY','Bills '+str(bills)+' | Sales '+v63_amount(sales),
-        'Collected at billing '+v63_amount(initial),
-        'Other bill receipts '+v63_amount(receipts)+' | Customer receipts '+v63_amount(account),
-        'Total recorded collection '+v63_amount(initial+receipts+account),
-        'Credit billed today '+v63_amount(max(0,float(sales)-float(initial))),
-        'Purchase '+v63_amount(purchase)+' | Expenses '+v63_amount(expenses),
-        'Total customer pending '+v63_amount(total_due)+' | Advance '+v63_amount(total_adv),
-        'Cash opening/closing not calculated: no verified cashbook reconciliation'])
-    try:
-        check=con.execute('PRAGMA quick_check').fetchone()[0]
-        if check!='ok':alerts.append('Database integrity: '+str(check))
-    except Exception as exc:alerts.append('Database check failed: '+str(exc))
-    sections.append(['6. BUSINESS ALERTS: '+('; '.join(alerts) if alerts else 'No basic errors found')])
-    # Never invent daily profit: no verified historical COGS ledger.
+    for cid,name,sales,received,net in customer_rows:
+        if cid in by_customer or sales or received:
+            customers.append(f'{name} | Bill {v63_amount(sales)} | Collected {v63_amount(received)}')
+            customers.extend(by_customer.get(cid,[]))
+        if net>0:
+            total_due+=net
+            balances.append(f'{name} pending {v63_amount(net)}')
+        elif net<0:
+            total_adv-=net
+            balances.append(f'{name} advance {v63_amount(-net)}')
+    if len(customers)==1:customers.append('No customer activity')
+    balances.append('Total pending '+v63_amount(total_due)+' | Advance '+v63_amount(total_adv))
+    sections.extend([customers,balances])
+    product_lines=[f'{name} {v63_quantity(qty)} {unit}  {v63_amount(amount)}'
+                   for (name,unit),(qty,amount) in products.items()]
+    sections.append(['3. PRODUCT SALES']+(product_lines or ['No products sold']))
+
+    suppliers=['4. PURCHASES AND SUPPLIERS']
+    for supplier,name,unit,qty,amount in rows('''SELECT p.supplier,pr.name,pr.unit,SUM(p.qty),SUM(p.amount)
+       FROM purchases p JOIN products pr ON pr.id=p.product_id WHERE substr(p.created,1,10)=?
+       GROUP BY p.supplier,pr.name,pr.unit ORDER BY p.supplier,pr.name,pr.unit''',(day,)):
+        suppliers.append(f"{supplier or 'Unassigned'} | {name} {v63_quantity(qty)} {unit}  {v63_amount(amount)}")
+    for supplier,paid,net in rows('''WITH ledger AS (
+            SELECT supplier,substr(created,1,10) AS dt,amount,paid FROM purchases
+            UNION ALL SELECT supplier,substr(created,1,10),0,amount FROM supplier_payments
+        )
+        SELECT supplier,SUM(CASE WHEN dt=? THEN paid ELSE 0 END),ROUND(SUM(amount-paid),2)
+        FROM ledger WHERE dt<=? GROUP BY supplier ORDER BY supplier''',(day,day)):
+        if paid or net:
+            position='Advance' if net<0 else 'Due'
+            suppliers.append(f"{supplier or 'Unassigned'} | Paid {v63_amount(paid)} | {position} {v63_amount(abs(net))}")
+    if len(suppliers)==1:suppliers.append('No purchases or balances')
+    sections.append(suppliers)
+
+    stock=['5. STOCK BY PRODUCT']
+    alerts=[]
+    mismatch=con.execute('''SELECT COUNT(*) FROM invoices i
+        LEFT JOIN (SELECT invoice_id,SUM(amount) AS paid FROM payments GROUP BY invoice_id) p ON i.id=p.invoice_id
+        WHERE substr(i.created,1,10)<=? AND ABS(i.paid-COALESCE(p.paid,0))>0.005''',(day,)).fetchone()[0]
+    if mismatch:alerts.append(f'Review payment history for {mismatch} bills with inconsistent totals')
+    live=dict(rows('SELECT name,stock FROM products')) if day==closing_now().date().isoformat() else {}
+    for name,unit,opening,stock_in,stock_out,closing in stock_register_rows(day):
+        if closing < -0.0001:alerts.append('Negative stock for '+name)
+        if name in live and abs(float(live[name])-float(closing))>0.001:
+            alerts.append('Stock mismatch for '+name)
+        if any(abs(float(x))>=0.0001 for x in (opening,stock_in,stock_out,closing)):
+            stock.append(f'{name} ({unit}) | Open {v63_quantity(opening)} | IN {v63_quantity(stock_in)} | OUT {v63_quantity(stock_out)} | Close {v63_quantity(closing)}')
+    if len(stock)==1:stock.append('No stock movement or balance recorded')
+    sections.append(stock)
+    sections.append(['6. BUSINESS ALERTS']+(alerts or ['No stock or payment alerts']))
     return sections,alerts
 
+def report_fingerprint(sections):
+    # Hash only stable report content, excluding the time it was prepared.
+    # This catches backdated corrections, deletions and same-second changes.
+    return hashlib.sha256(json.dumps(sections,ensure_ascii=False).encode('utf-8')).hexdigest()
+
 def v63_split_sections(sections,limit=3500):
-    # Prefer ONE message; only split when the complete message is too long.
     full='\n\n'.join('\n'.join(s) for s in sections)
     if len(full)<=limit:return [full]
-    chunks=[];current=''
-    for section in sections:
-        block='\n'.join(section)
-        # Split oversized sections on complete lines, not arbitrary characters.
-        for line in block.split('\n'):
-            if len(line)>limit-100:
-                raise ValueError('A report line is too long for safe WhatsApp text. Review saved TXT report.')
-            if current and len(current)+len(line)+1>limit-100:
-                chunks.append(current);current=''
-            current+=(('\n' if current else '')+line)
-        if current:current+='\n'
-    if current.strip():chunks.append(current.strip())
-    return ['DAILY REPORT '+day_marker+' | Part '+str(i+1)+'/'+str(len(chunks))+'\n'+part.strip()
-            for i,part in enumerate(chunks)] if (day_marker:=sections[0][0].split(' | ')[-1]) else chunks
+    day=sections[0][0].split(' | ')[-1]
+    heading='DAILY REPORT '+day+' | Part '
+    available=limit-len(heading)-16
+    if available<1:raise ValueError('WhatsApp message limit too small')
+    chunks=[]
+    while len(full)>available:
+        cut=full.rfind('\n',0,available+1)
+        if cut<=0:cut=available
+        chunks.append(full[:cut])
+        full=full[cut:].lstrip('\n')
+    if full:chunks.append(full)
+    return [f'{heading}{index}/{len(chunks)}\n{part}' for index,part in enumerate(chunks,1)]
 
 def v63_clipboard(message):
-    root.clipboard_clear();root.clipboard_append(message);root.update()
+    root.clipboard_clear()
+    root.clipboard_append(message)
+    root.update_idletasks()
 
+_closing_active=False
 def v63_prepare_report():
-    day=closing_date.get().strip()
+    global _closing_active
+    if _closing_active:return
+    _closing_active=True
     try:
-        sections,alerts=v63_report(day)
+        day=selected_closing_day()
+        before=con.execute('PRAGMA data_version').fetchone()
         backup_file=automatic_backup(force=True)
         if not backup_file.is_file() or backup_file.stat().st_size==0:
-            raise RuntimeError('Backup file missing or empty; report not opened.')
-        sections.append(['BACKUP: OK'])
+            raise RuntimeError('Missing closing backup. Please check storage space.')
+        sections,alerts=v63_report(day)
+        if before!=con.execute('PRAGMA data_version').fetchone():
+            raise RuntimeError('Data changed in another window. Please prepare the report again.')
+        fingerprint=report_fingerprint(sections)
+        now=closing_now()
+        sections[0].append('Prepared '+now.strftime('%d %b %Y %I:%M %p IST'))
+        sections.append(['Backup verified'])
         report='\n\n'.join('\n'.join(section) for section in sections)
-        file=CLOSING_DIR/('ASCT_Daily_Closing_'+day+'_'+datetime.now().strftime('%H%M%S')+'.txt')
+        file=CLOSING_DIR/f'ASCT_Daily_Closing_{day}_{now:%Y%m%d_%H%M%S_%f}.txt'
         file.write_text(report,encoding='utf-8-sig')
         parts=v63_split_sections(sections)
-        if len(parts)==1:
-            v63_clipboard(parts[0])
-            webbrowser.open('https://web.whatsapp.com/send?phone='+OWNER_WHATSAPP+'&text='+quote(parts[0]) if len(parts[0])<=1700 else 'https://web.whatsapp.com/send?phone='+OWNER_WHATSAPP)
-            note=('Report prepared as ONE WhatsApp text.\n'
-                  'If the text is not prefilled, click the WhatsApp message box and press Ctrl+V.\n'
-                  'Press Send, then confirm below.\n\nBackup: '+str(backup_file)+'\nSaved: '+str(file))
-            if alerts:note+='\n\nCHECKS: '+ '; '.join(alerts[:5])
-            messagebox.showinfo('Daily closing - one message',note)
-        else:
-            webbrowser.open('https://web.whatsapp.com/send?phone='+OWNER_WHATSAPP)
-            if not messagebox.askokcancel('Long report - '+str(len(parts))+' parts',
-                'A single message exceeds the safe text size.\n'
-                'Only now the report will be split into '+str(len(parts))+' parts.\n'
-                'Each part is copied in order. Paste with Ctrl+V and SEND before continuing.\n'
-                'Cancel to stop without confirming delivery.'):
-                return
-            for index,part in enumerate(parts,1):
-                v63_clipboard(part)
-                if not messagebox.askokcancel('WhatsApp Part '+str(index)+'/'+str(len(parts)),
-                    'Part '+str(index)+'/'+str(len(parts))+' copied.\nPaste into WhatsApp and press Send.\n'
-                    'Only click OK AFTER sending this part.\nCancel stops further parts.'):
-                    return
+        # Keep private customer balances out of browser URLs and history.
+        if not webbrowser.open('https://web.whatsapp.com/send?phone='+OWNER_WHATSAPP):
+            raise RuntimeError(f'Unable to open WhatsApp. The report is saved at {file}')
+        for index,part in enumerate(parts,1):
+            v63_clipboard(part)
+            note=(f'Part {index} of {len(parts)} copied for the owner (+{OWNER_WHATSAPP}).\n'
+                  'Check the recipient, paste with Ctrl+V and press Send in WhatsApp.\n'
+                  'Click OK after sending. Cancel to leave the report unconfirmed.')
+            if index==1:
+                note+=f'\n\nBackup saved at {backup_file}\nReport saved at {file}'
+                if alerts:note+='\n\n'+'\n'.join(alerts[:5])
+            if not messagebox.askokcancel('Daily closing • '+day,note,default='cancel'):return
         if messagebox.askyesno('Confirm WhatsApp send',
-            'Did you SEND '+('the single complete report?' if len(parts)==1 else 'ALL '+str(len(parts))+' parts?')+
-            '\nChoose NO if anything was not sent.'):
-            status=CLOSING_DIR/('ASCT_Confirmed_Sent_'+day+'.txt')
-            status.write_text('User-confirmed WhatsApp Send (delivery not independently verified) at '+datetime.now().isoformat(timespec='seconds')+
-                '\nParts: '+str(len(parts))+'\nReport: '+str(file),encoding='utf-8')
+            'Did you send the entire report to the owner?\nThis records your confirmation only. WhatsApp delivery cannot be verified.',default='no'):
+            status=CLOSING_DIR/f'ASCT_Confirmed_Sent_{day}.txt'
+            tmp=status.with_suffix('.tmp')
+            tmp.write_text('User-confirmed WhatsApp send (delivery unverified) '+closing_now().isoformat(timespec='seconds')+
+                f'\nParts: {len(parts)}\nReport: {file}\nFingerprint: {fingerprint}',encoding='utf-8')
+            tmp.replace(status)
+            if v64_report_state(day)!='confirmed':
+                messagebox.showwarning('Review daily report','Business records changed during preparation. Please prepare an updated report.')
     except Exception as ex:
-        messagebox.showerror('Daily closing failed','No sent confirmation recorded.\n'+str(ex))
+        messagebox.showerror('Daily closing failed','No new send confirmation recorded.\n'+str(ex))
+    finally:
+        _closing_active=False
 
-ttk.Button(closing_frame,text='CLOSE DAY: SEND OWNER WHATSAPP',command=v63_prepare_report).pack(side='left',padx=9)
+ttk.Button(closing_frame,text='Prepare owner WhatsApp report',command=v63_prepare_report).pack(side='left',padx=9)
 
 def v64_report_state(day):
-    # User confirmation is not proof of delivery; never mark a report sent automatically.
-    sent=CLOSING_DIR/('ASCT_Confirmed_Sent_'+day+'.txt')
-    if not sent.is_file():return 'unsent'
+    sent=CLOSING_DIR/f'ASCT_Confirmed_Sent_{day}.txt'
     try:
-        sent_time=datetime.fromtimestamp(sent.stat().st_mtime)
-        # A new transaction after confirmation makes the previously prepared report stale.
-        for table in ('invoices','payments','customer_payments','purchases','expenses','stock_adjustments','daily_rates'):
-            last=con.execute('SELECT MAX(created) FROM '+table+' WHERE substr(created,1,10)=?',(day,)).fetchone()[0] if table not in ('daily_rates',) else con.execute('SELECT MAX(changed) FROM daily_rates WHERE substr(changed,1,10)=?',(day,)).fetchone()[0]
-            if last and datetime.fromisoformat(last)>sent_time:return 'revised'
-    except (OSError,ValueError,sqlite3.Error):return 'review'
-    return 'confirmed'
+        content=sent.read_text(encoding='utf-8')
+        match=re.search(r'\nFingerprint: ([a-f0-9]{64})\Z',content)
+        if not match:return 'review'  # Legacy records lack a verifiable snapshot.
+        sections,_=v63_report(day)
+        return 'confirmed' if report_fingerprint(sections)==match.group(1) else 'revised'
+    except FileNotFoundError:return 'unsent'
+    except (OSError,TypeError,ValueError,sqlite3.Error):return 'review'
 
 def v61_shutdown():
-    day=datetime.now().strftime('%Y-%m-%d')
+    global _closing_active
+    if _closing_active:return
+    if cart:
+        choice=messagebox.askyesnocancel('Unsaved bill','Save the current bill as a draft before closing?')
+        if choice is None:return
+        if choice and not save_bill_draft():return
+    day=closing_now().date().isoformat()
     state=v64_report_state(day)
     if state!='confirmed':
-        reason={'unsent':'Today\'s owner WhatsApp report is NOT confirmed sent.',
-                'revised':'New business entries were recorded AFTER the last report. A revised report is needed.',
-                'review':'Unable to verify today\'s report status. Please review.'}[state]
-        choice=messagebox.askyesnocancel('Daily closing reminder',reason+
-            '\n\nYES: Prepare backup and report now\nNO: Exit without sending\nCANCEL: Keep software open')
+        reason={'unsent':'Today’s owner WhatsApp report has no send confirmation.',
+                'revised':'Business records have changed. The owner report needs updating.',
+                'review':'Unable to verify today’s report status. Please review.'}[state]
+        _closing_active=True
+        try:
+            choice=messagebox.askyesnocancel('Daily closing reminder',reason+
+                '\n\nYES   Prepare backup and report now\nNO    Exit without sending\nCANCEL   Keep the app open')
+        finally:
+            _closing_active=False
         if choice is None:return
         if choice:
             closing_date.set(day)
@@ -3537,21 +3863,18 @@ def v61_shutdown():
     root.destroy()
 root.protocol('WM_DELETE_WINDOW',v61_shutdown)
 
-# Check every minute so the 11:30 PM reminder is not delayed by up to an hour.
-# Show it once per day per running session; later edits are still checked on exit.
 _v81_last_closing_reminder_day=None
 def v61_reminder():
     global _v81_last_closing_reminder_day
-    now=datetime.now()
-    day=now.strftime('%Y-%m-%d')
-    if (now.hour,now.minute)>=(23,30) and _v81_last_closing_reminder_day!=day:
+    now=closing_now()
+    day=now.date().isoformat()
+    if not _closing_active and (now.hour,now.minute)>=(23,30) and _v81_last_closing_reminder_day!=day:
         if v64_report_state(day)!='confirmed':
             _v81_last_closing_reminder_day=day
-            messagebox.showwarning('11:30 PM closing reminder',
-                'Today\'s owner WhatsApp closing report is not confirmed sent.\n'
-                'Open Reports & Backup to prepare and review the report before closing.')
-    root.after(60*1000,v61_reminder)
-root.after(60*1000,v61_reminder)
+            messagebox.showwarning('11:30 PM IST closing reminder',
+                'Today’s owner report is still pending.\nOpen Reports & Backup to prepare it.')
+    root.after(60000,v61_reminder)
+root.after(1000,v61_reminder)
 
 # Global shortcut: Ctrl+S saves only while the New Bill page is active.
 def save_shortcut(event):
@@ -3579,93 +3902,126 @@ def v81_setup_pin():
     b=simpledialog.askstring('Confirm PIN','Enter the same PIN again:',show='*',parent=root)
     if a!=b:return messagebox.showerror('PIN mismatch','PIN was not saved.')
     salt=secrets.token_hex(16)
-    tmp=V81_PIN_FILE.with_suffix('.tmp')
-    tmp.write_text(json.dumps({'salt':salt,'hash':v81_pin_hash(a,salt)}),encoding='utf-8')
-    os.replace(tmp,V81_PIN_FILE)
+    try:
+        # Exclusive creation prevents two setup dialogs replacing each other's PIN.
+        payload=json.dumps({'salt':salt,'hash':v81_pin_hash(a,salt)})
+        with V81_PIN_FILE.open('x',encoding='utf-8') as handle:
+            handle.write(payload)
+    except OSError as exc:
+        return messagebox.showerror('PIN setup failed',str(exc))
     messagebox.showinfo('Owner PIN','PIN configured. Keep it private and secure.')
 
 def v81_verify_pin(pin):
     try:
         stored=json.loads(V81_PIN_FILE.read_text(encoding='utf-8'))
         return secrets.compare_digest(v81_pin_hash(pin,stored['salt']),stored['hash'])
-    except (OSError,ValueError,KeyError):return False
+    except (OSError,TypeError,ValueError,KeyError):return False
+
+def v81_authorize_reset():
+    import time
+    lockfile=V81_SECURITY_DIR/'pin_attempts.json'
+    try:
+        state=json.loads(lockfile.read_text(encoding='utf-8'))
+        if (not isinstance(state,dict) or not isinstance(state.get('count'),int)
+                or not 0<=state['count']<5 or not isinstance(state.get('until'),(int,float))
+                or not 0<=state['until']<float('inf')):
+            raise ValueError('Unable to verify owner PIN lock status.')
+    except FileNotFoundError:
+        state={'count':0,'until':0}
+    if time.time()<state['until']:
+        messagebox.showerror('Locked','Too many incorrect PINs. Try again after 15 minutes.')
+        return False
+    pin=simpledialog.askstring('Owner authorization','Enter your owner PIN',show='*',parent=root)
+    if pin is None:return False
+    valid=v81_verify_pin(pin)
+    if valid:
+        state={'count':0,'until':0}
+    else:
+        state['count']+=1
+        if state['count']>=5:state={'count':0,'until':time.time()+900}
+    tmp=lockfile.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state),encoding='utf-8')
+    tmp.replace(lockfile)
+    if not valid:
+        reason='Too many attempts. Try again in 15 minutes.' if state['until'] else 'Incorrect owner PIN.'
+        messagebox.showerror('Invalid PIN',reason+' No business data was changed.')
+    return valid
 
 def v81_reset_business_data():
     if not V81_PIN_FILE.exists():
         return messagebox.showerror('Owner PIN required','Set the owner PIN first.')
-    if not messagebox.askyesno('DANGER: Complete Business Reset',
-        'This permanently clears all customers, suppliers, invoices, purchases, payments, stock history and recycle bin.\n'
-        'A separate backup will be saved. Continue?',parent=root):return
-    # Enforce lockout before prompting for a PIN, including after app restart.
-    lockfile=V81_SECURITY_DIR/'pin_attempts.json'
-    try:state=json.loads(lockfile.read_text())
-    except (OSError,ValueError):state={'count':0,'until':0}
-    import time
-    if time.time()<state.get('until',0):
-        return messagebox.showerror('Locked','Too many incorrect PINs. Try again after 15 minutes.')
-    pin=simpledialog.askstring('Owner Authorization','Enter your owner PIN:',show='*',parent=root)
-    if pin is None:return
-    if not v81_verify_pin(pin):
-        state['count']=state.get('count',0)+1
-        if state['count']>=5:state={'count':0,'until':time.time()+900}
-        lockfile.write_text(json.dumps(state))
-        return messagebox.showerror('Invalid PIN','Owner PIN incorrect. No data was changed.')
-    lockfile.write_text(json.dumps({'count':0,'until':0}))
-    confirm=simpledialog.askstring('Final Confirmation',
-        'Type RESET ALL BUSINESS DATA to permanently clear records:',parent=root)
-    if confirm!='RESET ALL BUSINESS DATA':return
-    backup=V81_RESET_BACKUPS/('ASCT_PRE_RESET_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.db')
+    if not messagebox.askyesno('Complete business reset',
+        'This clears customers, suppliers, invoices, expenses, purchases, payments, stock history and the recycle bin.\n\n'
+        'Shop settings and your owner PIN stay in place. Bill numbers continue in sequence to avoid reusing an old receipt. '
+        'A backup and any saved bill draft will be archived. '
+        'Unsaved work will be lost and the app will close. Continue?',parent=root,default='no'):return
     try:
-        # SQLite online backup preserves consistency, including WAL contents.
-        with sqlite3.connect(backup) as target:con.backup(target)
-        with sqlite3.connect(backup) as check:
-            if check.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
-                raise RuntimeError('Pre-reset backup integrity check failed')
-        # Temporarily disable FK enforcement for the all-table wipe. SQLite cannot
-        # reliably clear cyclic/parent-child tables in arbitrary schema order.
-        # Validate all foreign keys before committing, and always restore enforcement.
-        con.execute('PRAGMA foreign_keys=OFF')
+        if not v81_authorize_reset():return
+        confirm=simpledialog.askstring('Final confirmation',
+            'Type RESET ALL BUSINESS DATA to permanently clear records',parent=root)
+        if confirm!='RESET ALL BUSINESS DATA':return
+        if con.in_transaction:
+            raise RuntimeError('A transaction is still open. Finish it before resetting.')
+        version=con.execute('PRAGMA data_version').fetchone()
+        backup=verified_backup(V81_RESET_BACKUPS/f'ASCT_PRE_RESET_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
+        archived_draft=backup.with_suffix('.draft.json')
         try:
-          with con:
-            # Keep the schema and business branding; clear all transactional rows.
-            tables=[r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
-            for name in tables:
-                if name=='business_settings':continue
-                if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',name):raise RuntimeError('Unexpected table name')
-                con.execute('DELETE FROM "'+name+'"')
-            for name,unit in PRODUCT_CATALOG+[('Packing Bag','Nos')]:
-                con.execute('INSERT INTO products(name,unit,stock,cost,rate,hsn,tax,active) VALUES(?,?,0,0,0,"",0,1)',(name,unit))
-            con.execute('INSERT INTO invoice_sequence(id,last_number) VALUES(1,0)')
-            con.execute("INSERT INTO stock_register_baseline(product_id,initial_qty,started) SELECT id,0,datetime('now','localtime') FROM products")
-            if con.execute('PRAGMA foreign_key_check').fetchall():
-                raise RuntimeError('Foreign key check failed; reset rolled back.')
-        finally:
-          con.execute('PRAGMA foreign_keys=ON')
-        messagebox.showinfo('Reset completed','Fresh business data created.\\nVerified backup: '+str(backup))
-        refresh_all()
+            with con:
+                con.execute('BEGIN IMMEDIATE')
+                if version!=con.execute('PRAGMA data_version').fetchone():
+                    raise RuntimeError('Data changed during backup. Close other billing windows and try again.')
+                # Keep FK enforcement on. Validate the reseeded database before commit.
+                con.execute('PRAGMA defer_foreign_keys=ON')
+                tables=rows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                for (name,) in tables:
+                    # Existing PDFs are stored separately under the invoice number.
+                    if name in ('business_settings','invoice_sequence'):continue
+                    if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',name):raise RuntimeError('Unexpected table name')
+                    con.execute('DELETE FROM "'+name+'"')
+                con.executemany("INSERT INTO products(name,unit) VALUES(?,?)",PRODUCT_CATALOG+[('Packing Bag','Nos')])
+                con.execute("INSERT INTO stock_register_baseline(product_id,initial_qty,started) SELECT id,0,datetime('now','localtime') FROM products")
+                if con.execute('PRAGMA foreign_key_check').fetchone():
+                    raise RuntimeError('Foreign key check failed. Reset rolled back.')
+                if DRAFT_FILE.exists():DRAFT_FILE.rename(archived_draft)
+        except Exception:
+            if archived_draft.exists() and not DRAFT_FILE.exists():
+                archived_draft.rename(DRAFT_FILE)
+            raise
     except Exception as ex:
-        messagebox.showerror('Reset stopped','Reset did not complete.\n'+str(ex)+'\nBackup: '+str(backup))
+        return messagebox.showerror('Reset stopped','Reset did not complete.\n'+str(ex))
+    # Discard every open editor and in-memory cart before IDs can be reused.
+    messagebox.showinfo('Reset completed','Reopen the app to start using the new accounts.\n\nVerified backup saved at\n'+str(backup))
+    root.destroy()
 
-v81_security=ttk.LabelFrame(tabs['Shop Settings'],text='V81 Owner Security & Complete Business Reset',padding=12)
+v81_security=ttk.LabelFrame(tabs['Shop Settings'],text='Owner security and data reset',padding=12)
 v81_security.pack(fill='x',padx=15,pady=10)
-ttk.Label(v81_security,text='DANGER: Reset clears business records; shop branding is retained. Verified backup, owner PIN and typed confirmation required.').pack(anchor='w')
-ttk.Button(v81_security,text='SET UP OWNER PIN',command=v81_setup_pin).pack(side='left',padx=5,pady=8)
-ttk.Button(v81_security,text='COMPLETE BUSINESS RESET (BACKUP + PIN)',command=v81_reset_business_data).pack(side='left',padx=5,pady=8)
+ttk.Label(v81_security,text='Reset clears business records. Your shop details are retained. A verified backup, owner PIN and typed confirmation are required.',wraplength=780).pack(anchor='w')
+ttk.Button(v81_security,text='Set up owner PIN',command=v81_setup_pin).pack(side='left',padx=5,pady=8)
+ttk.Button(v81_security,text='Complete business reset',style='Danger.TButton',command=v81_reset_business_data).pack(side='left',padx=5,pady=8)
 
 purge_expired_recycle()
 refresh_recycle()
-nb.bind('<<NotebookTabChanged>>',lambda event:refresh_recycle() if nb.tab(nb.select(),'text')=='Recycle Bin' else None,add='+')
-
-nb.bind('<<NotebookTabChanged>>',lambda event: (refresh_ledger_customers(),refresh_ledger()) if nb.tab(nb.select(),'text')=='Customer Ledger' else None,add='+')
 def refresh_all():
     refresh_customers();refresh_opening_table();refresh_products();refresh_stock_history();refresh_profit_loss();refresh_purchases();refresh_supplier_accounts();v66_refresh_management();refresh_bag_management();refresh_history();refresh_reports();refresh_dashboard();refresh_sales_customers();refresh_sales_report();refresh_account_payment_history();refresh_daily_stock_register()
     refresh_combo(cp_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
     refresh_combo(bill_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
+    filter_bill_customers()
     # Order dropdowns by the 14-item catalog; IDs remain unchanged in SQLite.
     product_order = "CASE name " + " ".join(f"WHEN '{name}' THEN {i}" for i,(name,unit) in enumerate(PRODUCT_CATALOG,1)) + " ELSE 99 END, name"
     refresh_combo(bill_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
+    current=con.execute('SELECT id,rate,unit FROM products WHERE id=?',(combo_id(bill_product.get()),)).fetchone()
+    if current!=_rate_snapshot:selected_product()
+    else:stock_preview()
     refresh_combo(purchase_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
     refresh_combo(daily_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
 refresh_all()
-root.mainloop()
-con.close()
+selected_product()
+nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
+root.bind('<F2>',lambda event:nb.select(tab_pages['New Bill']))
+highlight_active_tab()
+refresh_clock()
+if __name__ == '__main__':
+    try:
+        root.mainloop()
+    finally:
+        con.close()
