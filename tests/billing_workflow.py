@@ -215,3 +215,65 @@ def test_dashboard_scaling():
 
 check('zoom_preserves_unsaved_bill',test_live_zoom)
 check('dashboard_dpi_and_trends',test_dashboard_scaling)
+
+
+def test_language_and_paper_dialog():
+    """Switch the live screens, including an unsaved bill. Use only disposable data."""
+    failures=[]
+    def click_choices(control,rows,save=True):
+        control.invoke()
+        win=locale.dialog
+        page=win.winfo_children()[0]
+        for row,col in rows:
+            page.grid_slaves(row=row,column=col)[0].invoke()
+        page.grid_slaves(row=5,column=2 if save else 1)[0].invoke()
+        root.update()
+        assert not win.winfo_exists()
+    nav.buttons['New Bill'].invoke()
+    root.update()
+    bill_customer.set('1 | Sample Customer')
+    bill_product.set(f"{pid('Black Coconut')} | Black Coconut")
+    selected_product()
+    setentry(bill_qty,2)
+    setentry(bill_rate,60)
+    add_to_cart()
+    paid_text.set('31')
+    bill_method.set('UPI')
+    before=list(con.iterdump())
+    old=[line.copy() for line in cart]
+    with patch.object(root,'report_callback_exception',side_effect=lambda *args:failures.append(args)):
+        click_choices(header.language,[(1,1),(2,1),(3,2)],False)
+        equal(billing_options.app_language,'en')
+        click_choices(header.language,[(1,1),(2,2),(3,2)])
+        stored=BillingOptions(DATA)
+        equal((stored.app_language,stored.bill_language,stored.paper),('ta','en','A5'))
+        equal(page_title.get(),'New Bill')
+        equal(header.heading.cget('text'),'புதிய பில்')
+        assert 'English' in output_options.text and 'A5' in output_options.text
+        equal(cart,old)
+        equal(bill_method.get(),'UPI')
+        equal(paid_text.get(),'31')
+        equal(bill_customer.get(),'1 | Sample Customer')
+        equal(list(con.iterdump()),before)
+        for name in tabs:
+            nav.buttons[name].invoke()
+            root.update()
+            equal(page_title.get(),name)
+            equal(header.heading.cget('text'),locale.text(name))
+        nav.buttons['New Bill'].invoke()
+        root.update()
+        click_choices(output_options,[(1,2),(2,1),(3,1)])
+        equal(header.heading.cget('text'),'New Bill')
+        equal(billing_options.bill_language,'ta')
+        equal(billing_options.paper,'A6')
+        equal(cart,old)
+        equal(cart_total(),120)
+        equal(paid_text.get(),'31')
+        equal(bill_method.get(),'UPI')
+        click_choices(output_options,[(2,2)])
+        equal(billing_options.bill_language,'en')
+        clear_cart()
+    assert not failures,failures
+
+
+check('switch_languages_and_paper_live',test_language_and_paper_dialog)

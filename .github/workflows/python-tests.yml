@@ -17,7 +17,7 @@ jobs:
         if: hashFiles('AS_Coconut_Traders_Billing.py') != ''
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb xauth fonts-dejavu-core python3-tk
-          python -m pip install pillow reportlab pypdf
+          python -m pip install pillow reportlab pypdf uharfbuzz freetype-py
       - name: Run sample transaction tests
         if: hashFiles('RUN_AUTOMATED_TESTS.py') != ''
         run: |

@@ -3,6 +3,7 @@ from functools import lru_cache
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
+from asct_type import caption_image, TAMIL
 
 DARK = '#101F36'
 BLUE = '#2059D8'
@@ -155,7 +156,10 @@ class Action(tk.Canvas):
         px=self.ui.px
         self.typeface=self.ui.font(self.size,'normal' if self.kind=='nav' else 'bold')
         gap=px(27 if self.text else 20) if self.glyph else 0
-        self.configure(width=self.typeface.measure(self.text)+gap+px(self.pad*2+2),height=px(self.h))
+        self.displayed=self.ui.locale.text(self.text)
+        self.word_width=(caption_image(self.displayed,px(self.size),self.kind!='nav',INK).width
+                         if TAMIL.search(self.displayed) else self.typeface.measure(self.displayed))
+        self.configure(width=self.word_width+gap+px(self.pad*2+2),height=px(self.h))
         self.draw()
 
     def draw(self,event=None):
@@ -173,14 +177,26 @@ class Action(tk.Canvas):
         edge=('#80ABFF' if self.focused else '#C9D5E5' if self.kind=='line' else fill)
         rounded(self,0,0,width,height,fill,px(8),edge)
         center=height//2+int(self.pressed)
-        left=px(self.pad) if self.align=='left' else (width-self.typeface.measure(self.text)
+        art=None
+        span=self.word_width
+        if TAMIL.search(self.displayed):
+            reserve=px(27 if self.glyph else 0)+px(2*self.pad if self.align=='left' else 6)
+            for size in range(self.size,10,-1):
+                art=caption_image(self.displayed,px(size),self.kind!='nav',fg)
+                span=art.width
+                if span<=width-reserve:break
+        left=px(self.pad) if self.align=='left' else (width-span
                 -(px(27) if self.glyph and self.text else 0))//2
         if self.glyph:
             glyph=icon(self.glyph,fg,px(19))
             self.parts.append(glyph)
             self.create_image(left+px(9) if self.text else width//2,center,image=glyph)
             left+=px(27)
-        if self.text:self.create_text(left,center,text=self.text,font=self.typeface,fill=fg,anchor='w')
+        if art is not None:
+            photo=ImageTk.PhotoImage(art)
+            self.parts.append(photo)
+            self.create_image(left,center,image=photo,anchor='w')
+        elif self.text:self.create_text(left,center,text=self.displayed,font=self.typeface,fill=fg,anchor='w')
 
 
 def configure(root,ui):
@@ -188,6 +204,14 @@ def configure(root,ui):
     style=ttk.Style(root)
     style.theme_use('clam')
     style.layout('NoTabs.TNotebook.Tab', [])
+    # Centre image-based Tamil headings within each column.
+    def centre_images(nodes):
+        for key,settings in nodes:
+            if key=='Treeheading.image':settings.pop('side',None)
+            centre_images(settings.get('children',[]))
+    heading=style.layout('Treeview.Heading')
+    centre_images(heading)
+    style.layout('Treeview.Heading',heading)
     style.configure('NoTabs.TNotebook',borderwidth=0,lightcolor=BG,darkcolor=BG,bordercolor=BG)
     def apply():
         px,face=ui.px,ui.font
@@ -244,7 +268,7 @@ class Navigation:
         with Image.open(logo_path) as im:self.source=im.convert('RGBA')
         self.logo_label=tk.Label(self.frame,bg=WHITE,cursor='hand2',bd=0,padx=0,pady=0)
         self.logo_label.bind('<Button-1>',lambda e:select('Dashboard'))
-        self.foot=tk.Label(self.frame,text='ASCT   /   V82.1',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
+        self.foot=tk.Label(self.frame,text='ASCT   /   V82.2',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
         self.menu=tk.Canvas(self.frame,bg=DARK,highlightthickness=0,bd=0)
         self.scroll=ttk.Scrollbar(self.frame,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=self.scroll.set)
@@ -273,8 +297,10 @@ class Navigation:
         self.tip=tk.Toplevel(self.frame)
         self.tip.overrideredirect(True)
         self.tip.geometry(f'+{btn.winfo_rootx()+btn.winfo_width()+3}+{btn.winfo_rooty()}')
-        tk.Label(self.tip,text=self.titles.get(name,name),bg=DARK,fg=WHITE,
-                 font=self.ui.font(15,'bold'),padx=12,pady=6).pack()
+        label=tk.Label(self.tip,text=self.titles.get(name,name),bg=DARK,fg=WHITE,
+                 font=self.ui.font(15,'bold'),padx=12,pady=6)
+        self.ui.locale.caption(label)
+        label.pack()
 
     def hide_tip(self):
         if self.tip:
@@ -352,10 +378,13 @@ class Header(tk.Frame):
         self.ui=ui
         self.title=title
         self.toggle=Action(self,ui,'',toggle,glyph='menu',kind='plain',pad=8)
-        self.heading=tk.Label(self,textvariable=title,bg=WHITE,fg=INK,font=ui.font(25,'bold'))
+        self.heading=tk.Label(self,text='',bg=WHITE,fg=INK,font=ui.font(25,'bold'))
+        self.heading._skip_locale=True
         self.today=tk.Label(self,textvariable=today,bg=WHITE,fg=MUTED,font=ui.font(15),compound='left')
+        ui.locale.watch(self.today,today)
         self.backup=Action(self,ui,'Back up',backup,glyph='backup',kind='line')
         self.primary=Action(self,ui,'New bill   F2',new_bill,glyph='plus')
+        self.language=Action(self,ui,'தமிழ் / EN',ui.locale.choose,kind='soft',size=14,pad=10)
         self.zoom_frame=tk.Frame(self,bg=WHITE)
         self.decrease=Action(self.zoom_frame,ui,'',lambda:ui.step(-1),glyph='minus',kind='plain',pad=6,height=34)
         self.zoom=Action(self.zoom_frame,ui,'100%',lambda:ui.step(0),kind='plain',size=14,pad=4,height=34)
@@ -365,6 +394,7 @@ class Header(tk.Frame):
         # Keep the zoom controls reachable even in a very small window.
         self.primary.pack(side='right')
         self.backup.pack(side='right')
+        self.language.pack(side='right')
         self.zoom_frame.pack(side='right')
         self.heading.pack(side='left')
         tk.Frame(root,height=1,bg=EDGE).pack(fill='x')
@@ -378,27 +408,37 @@ class Header(tk.Frame):
         self.primary.pack_configure(padx=(px(10),px(22)))
         if self.backup.winfo_manager():self.backup.pack_configure(padx=(px(7),0))
         self.zoom_frame.pack_configure(padx=px(7))
+        self.language.pack_configure(padx=px(4))
         self.zoom.set(text=f'{self.ui.zoom}%')
         self.resize()
 
     def resize(self,event=None):
         ui=self.ui
         w=self.winfo_width()/ui.scale
-        if w>=540 and not self.backup.winfo_manager():
-            self.backup.pack(side='right',padx=(ui.px(7),0),before=self.zoom_frame)
-        elif w<540:
+        if w>=680 and not self.backup.winfo_manager():
+            self.backup.pack(side='right',padx=(ui.px(7),0),before=self.language)
+        elif w<680:
             self.backup.pack_forget()
-        if w>960:
+        if w>1150:
             if not self.today.winfo_manager():self.today.pack(side='right',padx=ui.px(8))
         else:self.today.pack_forget()
-        compact=w<785
+        compact=w<940
+        opt=ui.locale.options
+        self.language.set(text=('தமிழ் / EN' if w>=715 else 'தமிழ்')+'  ·  '+opt.paper)
         self.backup.set(text='' if compact else 'Back up')
         billing=self.title.get()=='New Bill'
         self.primary.set(text=('Save' if compact else 'Save bill   Ctrl+S') if billing else
                          ('New bill' if compact else 'New bill   F2'),glyph='save' if billing else 'plus')
         space=self.winfo_width()-ui.px(135)-sum(item.winfo_reqwidth() for item in
-                   [self.primary,self.backup,self.zoom_frame,self.today] if item.winfo_manager())
-        self.heading.configure(font=ui.fit(self.title.get(),space,25,16))
+                   [self.primary,self.backup,self.language,self.zoom_frame,self.today] if item.winfo_manager())
+        title=ui.locale.text(self.title.get())
+        if TAMIL.search(title):
+            for n in range(22,12,-1):
+                picture=ui.locale.photo(title,ui.px(n),True,INK)
+                if picture.width()<=space:break
+            self.heading.art=picture
+            self.heading.configure(text=title,image=picture,compound='none')
+        else:self.heading.configure(text=title,image='',font=ui.fit(title,space,25,16))
 
 
 class SalesChart(tk.Canvas):
@@ -407,6 +447,7 @@ class SalesChart(tk.Canvas):
         self.ui=ui
         self.days=[]
         self.hover=None
+        self.day_labels=[]
         self.bind('<Configure>',self.draw)
         self.bind('<Motion>',self.motion)
         self.bind('<Leave>',lambda e:self.show(None))
@@ -431,6 +472,7 @@ class SalesChart(tk.Canvas):
 
     def draw(self,event=None):
         self.delete('all')
+        self.day_labels=[]
         ui=self.ui
         px=ui.px
         w,h=self.winfo_width(),self.winfo_height()
@@ -466,8 +508,13 @@ class SalesChart(tk.Canvas):
         self.create_image(0,0,image=self.layer,anchor='nw')
         for i,((day,amount),(x,y)) in enumerate(zip(self.days,points)):
             date=day if step>=px(63) else day.split()[0]
-            self.create_text(x,h-px(13),text=date,fill=BLUE if i==6 else MUTED,
-                             font=ui.font(14,'bold' if i==6 else 'normal'))
+            date=ui.locale.text(date)
+            if TAMIL.search(date):
+                art=ui.locale.photo(date,px(13),i==6,BLUE if i==6 else MUTED)
+                self.day_labels.append(art)
+                self.create_image(x,h-px(13),image=art)
+            else:self.create_text(x,h-px(13),text=date,fill=BLUE if i==6 else MUTED,
+                                  font=ui.font(14,'bold' if i==6 else 'normal'))
             label=f'{amount:,.0f}' if amount>=1 or not amount else f'{amount:.2f}'
             if ui.font(13,'bold').measure(label)>step-px(4):
                 label=f'{amount/100000:.1f}L' if amount>=100000 else f'{amount/1000:.1f}k'

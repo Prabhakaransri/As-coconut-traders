@@ -10,7 +10,7 @@ py -3 -m unittest discover -s tests -v
 if errorlevel 1 goto failed
 py -3 RUN_AUTOMATED_TESTS.py
 if errorlevel 1 goto failed
-py -3 -m PyInstaller --noconfirm --clean --onedir --windowed --manifest ASCT.manifest --name AS_Coconut_Traders_Billing --icon AS_Coconut_Traders.ico --add-data "AS_Coconut_Traders_Logo.png;." --add-data "AS_Coconut_Traders_Header_Logo.png;." --add-data "Coconut_Banner.png;." --collect-all reportlab AS_Coconut_Traders_Billing.py
+py -3 -m PyInstaller --noconfirm --clean --onedir --windowed --manifest ASCT.manifest --name AS_Coconut_Traders_Billing --icon AS_Coconut_Traders.ico --add-data "AS_Coconut_Traders_Logo.png;." --add-data "AS_Coconut_Traders_Header_Logo.png;." --add-data "Coconut_Banner.png;." --add-data "fonts;fonts" --collect-binaries freetype --collect-all reportlab AS_Coconut_Traders_Billing.py
 if errorlevel 1 goto failed
 py -3 tests\windows_smoke.py
 if errorlevel 1 goto failed

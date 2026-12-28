@@ -2,3 +2,5 @@ Pillow>=11
 reportlab>=4.4
 pypdf>=5
 pyinstaller>=6.14
+uharfbuzz>=0.47
+freetype-py>=2.5.1

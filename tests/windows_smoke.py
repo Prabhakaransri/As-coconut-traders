@@ -1,8 +1,10 @@
 """Start and close only our child EXE, checking its disposable database."""
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -63,10 +65,18 @@ def smoke():
     exe = app_dir / 'AS_Coconut_Traders_Billing.exe'
     assert exe.is_file()
     check_manifest(exe)
-    for name in ('AS_Coconut_Traders_Logo.png', 'AS_Coconut_Traders_Header_Logo.png', 'Coconut_Banner.png'):
+    for name in ('AS_Coconut_Traders_Logo.png', 'AS_Coconut_Traders_Header_Logo.png', 'Coconut_Banner.png',
+                 'fonts/NotoSansTamil-Regular.ttf', 'fonts/NotoSansTamil-Bold.ttf', 'fonts/OFL.txt'):
         assert (exe.parent / '_internal' / name).read_bytes() == (stage / name).read_bytes()
+    translate = runpy.run_path(str(stage / 'asct_tamil.py'))['translate']
+    reminder = '11:30 PM IST closing reminder'
+    closing = 'Daily closing reminder'
     user32 = ctypes.WinDLL('user32')
     with tempfile.TemporaryDirectory(prefix='asct_smoke_') as temporary:
+        data = Path(temporary) / 'AS_Coconut_Traders_V72_Fresh_Start'
+        data.mkdir()
+        options = {'app_language': 'ta', 'bill_language': 'ta', 'paper': 'A5'}
+        (data / 'language_print.json').write_text(json.dumps(options), encoding='utf-8')
         child = subprocess.Popen([str(exe)], env=dict(os.environ, LOCALAPPDATA=temporary), cwd=temporary)
         seen = False
         try:
@@ -75,11 +85,11 @@ def smoke():
                 if child.poll() is not None:
                     break
                 for title, handle in windows(child).items():
-                    if '11:30 PM IST closing reminder' in title:
+                    if reminder in title or translate(reminder) in title:
                         user32.PostMessageW(handle, 0x0111, 1, 0)  # OK
-                    elif 'Daily closing reminder' in title:
+                    elif closing in title or translate(closing) in title:
                         user32.PostMessageW(handle, 0x0111, 7, 0)  # Exit without sending
-                    elif 'Premium Billing V82.1' in title and not seen:
+                    elif 'Premium Billing V82.2' in title and not seen:
                         check_window_dpi(user32, handle)
                         seen = True
                         time.sleep(3)
@@ -87,7 +97,7 @@ def smoke():
                     elif 'Unhandled exception' in title or 'Error' in title:
                         raise AssertionError(title)
             assert child.poll() == 0 and seen, 'EXE did not start and exit cleanly'
-            db = Path(temporary) / 'AS_Coconut_Traders_V72_Fresh_Start/billing.db'
+            db = data / 'billing.db'
             assert db.is_file(), 'Temporary database missing'
             con = sqlite3.connect(db)
             try:
@@ -95,7 +105,7 @@ def smoke():
                 assert con.execute('SELECT COUNT(*) FROM products').fetchone()[0] == 15
             finally:
                 con.close()
-            print('PASS packaged artwork, EXE startup, normal exit and database integrity')
+            print('PASS packaged artwork, Tamil fonts, Tamil/A5 startup, normal exit and database integrity')
         finally:
             if child.poll() is None:
                 child.terminate()

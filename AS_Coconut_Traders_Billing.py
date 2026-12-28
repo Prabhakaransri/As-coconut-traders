@@ -1,24 +1,24 @@
-import sqlite3, tkinter as tk, csv, shutil, os, sys, webbrowser, html, re, json, tempfile, hashlib, secrets
+import sqlite3, tkinter as tk, csv, shutil, os, sys, webbrowser, re, json, tempfile, hashlib, secrets
 from urllib.parse import quote
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from datetime import datetime, timedelta
 from pathlib import Path
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import mm
-
 # V45 build: logos/banner live next to the script, or in PyInstaller's bundle folder when packaged as an EXE.
 BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 
+from asct_bill import Bill
+from asct_options import BillingOptions
+from asct_language import Localizer, Dialogs, ChoiceBox
+import asct_printer
 from asct_dashboard import Dashboard
 from asct_display import Display, enable_native_dpi
 from asct_ui import Navigation, Header, Panel, Action, configure, GREEN, BLUE, BG, INK, MUTED, EDGE, WHITE
 enable_native_dpi()
-APP='AS Coconut Traders | Premium Billing V82.1'
+APP='AS Coconut Traders | Premium Billing V82.2'
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
+billing_options=BillingOptions(DATA)
 DB=DATA/'billing.db'
 con=sqlite3.connect(DB,timeout=10)
 
@@ -392,6 +392,8 @@ def fill(tree,data):
 root=tk.Tk()
 root.title(APP)
 ui=Display(root,DATA)
+locale=ui.locale=Localizer(root,ui,billing_options)
+messagebox=Dialogs(messagebox,locale)
 root.geometry(f'{min(ui.px(1480),root.winfo_screenwidth()-20)}x{min(ui.px(950),root.winfo_screenheight()-80)}')
 root.minsize(920,570)
 style=configure(root,ui)
@@ -577,7 +579,7 @@ def refresh_sales_report():
     daily=rows('SELECT substr(i.created,1,10),COUNT(*),SUM(i.total),SUM(i.paid),SUM(i.total-i.paid)'+base+' GROUP BY substr(i.created,1,10) ORDER BY substr(i.created,1,10) DESC',tuple(params))
     fill(daily_tree,[(d,n,money(t),money(p),money(b)) for d,n,t,p,b in daily])
     noun='bill' if len(detail)==1 else 'bills'
-    report_totals.config(text=f'{len(detail)} {noun}   |   Sales: {money(sum(x[5] for x in detail))}   |   Received: {money(sum(x[6] for x in detail))}   |   Balance: {money(sum(x[7] for x in detail))}')
+    locale.update(report_totals,f'{len(detail)} {noun}   |   Sales: {money(sum(x[5] for x in detail))}   |   Received: {money(sum(x[6] for x in detail))}   |   Balance: {money(sum(x[7] for x in detail))}')
 def refresh_sales_customers():
     old=sales_customer.get();opts=['All Customers','Walk-in']+[f'{a} | {b}' for a,b in rows('SELECT id,name FROM customers ORDER BY name')]
     sales_customer['values']=opts;sales_customer.set(old if old in opts else opts[0])
@@ -606,14 +608,14 @@ ledger_top.pack(fill='x',padx=10,pady=8)
 field_headers(ledger_top,('Customer','Period','From (YYYY-MM-DD)','To (YYYY-MM-DD)'))
 ledger_top.columnconfigure(0,weight=1)
 ledger_customer=ttk.Combobox(ledger_top,state='readonly',width=15)
-ledger_period=ttk.Combobox(ledger_top,state='readonly',values=['This Week','This Month','All Time','Custom Dates'],width=13)
+ledger_period=ChoiceBox(ledger_top,locale,state='readonly',values=['This Week','This Month','All Time','Custom Dates'],width=13)
 ledger_period.set('This Month')
 ledger_from=ttk.Entry(ledger_top,width=12)
 ledger_to=ttk.Entry(ledger_top,width=12)
 for col,widget in enumerate((ledger_customer,ledger_period,ledger_from,ledger_to)):
     widget.grid(row=1,column=col,sticky='ew',padx=5)
 ledger_summary=statement_summary(ledger_tab)
-ledger_summary.configure(text='Select a customer to view their account')
+locale.update(ledger_summary,'Select a customer to view their account')
 ledger_tree=table(ledger_tab,('Date & Time','Type','Reference','Debit (Sales)','Credit (Payment)','Running Balance'),
                   (160,130,166,98,105,115))
 ledger_tree.configure(height=6)
@@ -643,7 +645,7 @@ def refresh_ledger():
         cid=combo_id(ledger_customer.get())
         if cid is None:
             fill(ledger_tree,[])
-            ledger_summary.config(text='Select a customer to view their account')
+            locale.update(ledger_summary,'Select a customer to view their account')
             return
         start,end=ledger_dates()
         # All invoice payments (at billing or later) are represented as separate credits.
@@ -666,7 +668,8 @@ def refresh_ledger():
             current+=debit-credit;sales+=debit;received+=credit
             shown.append((dt.replace('T',' '),kind,ref,money(debit) if debit else '',money(credit) if credit else '',money(current)))
         fill(ledger_tree,shown)
-        ledger_summary.config(text=f'Opening: {money(opening)}   |   Purchases: {money(sales)}   |   Payments: {money(received)}   |   Closing Balance: {money(current)}')
+        ledger_summary._totals=(opening,sales,received,current)
+        locale.update(ledger_summary,f'Opening: {money(opening)}   |   Purchases: {money(sales)}   |   Payments: {money(received)}   |   Closing Balance: {money(current)}')
         return True
     except (ValueError,TypeError) as ex:messagebox.showerror('Ledger date error',str(ex))
 
@@ -678,7 +681,7 @@ ledger_pay.pack(fill='x',padx=10,pady=8)
 field_headers(ledger_pay,('Amount (₹)','Method','Reference (optional)'))
 ledger_pay.columnconfigure(2,weight=1)
 ledger_amount=ttk.Entry(ledger_pay,width=14)
-ledger_method=ttk.Combobox(ledger_pay,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=14)
+ledger_method=ChoiceBox(ledger_pay,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=14)
 ledger_method.set('UPI')
 ledger_reference=ttk.Entry(ledger_pay,width=18)
 for col,widget in enumerate((ledger_amount,ledger_method,ledger_reference)):
@@ -786,33 +789,33 @@ def export_ledger_csv():
 ttk.Button(ledger_exports,text='Export CSV',style='Soft.TButton',command=export_ledger_csv).pack(side='left',padx=5)
 
 def save_statement_pdf():
+    from asct_statement import Statement
     try:
         cid=combo_id(ledger_customer.get())
         if cid is None:raise ValueError('Select a customer first')
-        refresh_ledger()
+        if not refresh_ledger():return
         start,end=ledger_dates()
         name,phone=con.execute('SELECT name,COALESCE(phone,"") FROM customers WHERE id=?',(cid,)).fetchone()
         folder=DATA/'Customer_Statements'/f'{safe_folder(name)}_{cid}'
         folder.mkdir(parents=True,exist_ok=True)
-        path=folder/f'Statement_{start}_{end}.pdf'
-        doc=SimpleDocTemplate(str(path),pagesize=(210*mm,297*mm),leftMargin=13*mm,rightMargin=13*mm,topMargin=15*mm,bottomMargin=15*mm)
-        styles=getSampleStyleSheet()
-        body=styles['Normal']; small=ParagraphStyle('statementSmall',parent=body,fontSize=8,leading=11)
-        story=[Paragraph(html.escape(setting('shop_name')),styles['Heading1']),
-               Paragraph('CUSTOMER ACCOUNT STATEMENT',styles['Heading2']),
-               Paragraph(f'<b>Customer:</b> {html.escape(name)} &nbsp; <b>Phone:</b> {html.escape(phone)}',body),
-               Paragraph(f'<b>Period:</b> {start} to {end}',body),
-               Spacer(1,5*mm)]
-        data=[['Date','Type / Reference','Debit (INR)','Credit (INR)','Balance (INR)']]
-        for item in ledger_tree.get_children():
-            dt,kind,ref,debit,credit,balance=ledger_tree.item(item)['values']
-            data.append([str(dt)[:10],Paragraph(html.escape(str(kind)+' / '+str(ref)),small),str(debit).replace('₹',''),str(credit).replace('₹',''),str(balance).replace('₹','')])
-        if len(data)==1:data.append(['','No transactions','','',''])
-        tab=Table(data,colWidths=[24*mm,70*mm,28*mm,28*mm,34*mm],repeatRows=1)
-        tab.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#DCEDE2')),('GRID',(0,0),(-1,-1),0.3,colors.grey),('VALIGN',(0,0),(-1,-1),'TOP'),('FONTSIZE',(0,0),(-1,-1),8),('ALIGN',(2,1),(-1,-1),'RIGHT'),('BOTTOMPADDING',(0,0),(-1,-1),6)]))
-        story.extend([tab,Spacer(1,5*mm),Paragraph(html.escape(ledger_summary.cget('text')),small),Spacer(1,8*mm),Paragraph('Generated: '+datetime.now().strftime('%d-%m-%Y %I:%M %p'),small)])
-        doc.build(story)
+        path=folder/f'Statement_{start}_{end}{billing_options.suffix}.pdf'
+        period=f'{start} - {end}'
+        if ledger_period.get()=='All Time':
+            period='அனைத்து நாட்களும்' if billing_options.bill_language=='ta' else 'All time'
+        data=dict(number=f'Statement {cid}',name=name,phone=phone,period=period,
+                  entries=[ledger_tree.item(item)['values'] for item in ledger_tree.get_children()],
+                  totals=[money(value) for value in ledger_summary._totals])
+        shop={key:setting(key).strip() for key in ('shop_name','phone')}
+        doc=Statement(data,shop,receipt_logo(),billing_options.paper,billing_options.bill_language)
+        with tempfile.NamedTemporaryFile(dir=folder,suffix='.pdf',delete=False) as tmp:
+            temp_path=Path(tmp.name)
+        try:
+            doc.save(temp_path)
+            os.replace(temp_path,path)
+        finally:
+            temp_path.unlink(missing_ok=True)
         if messagebox.askyesno('Statement saved',f'PDF saved:\n{path}\n\nOpen now?'):open_pdf(path)
+        return path
     except Exception as ex:messagebox.showerror('Statement PDF error',str(ex))
 
 def share_statement_whatsapp():
@@ -1103,9 +1106,9 @@ product_save_button.grid(row=3,column=3,sticky='ew',padx=5)
 def refresh_product_action_state():
     selected_id=selected_stock_product_id()
     if selected_id is not None:
-        product_save_button.configure(text='Update product',command=update_product)
+        locale.update(product_save_button,'Update product',command=update_product)
     else:
-        product_save_button.configure(text='Save product',command=add_product)
+        locale.update(product_save_button,'Save product',command=add_product)
 
 # Product master editing and auditable stock corrections.
 def selected_stock_product_id():
@@ -1351,7 +1354,7 @@ f=tabs['Purchases'];form=ttk.LabelFrame(f,text='Record Supplier Purchase / Stock
 supplier=entry(form,'Supplier name',0);purchase_product=ttk.Combobox(form,state='readonly',width=32);ttk.Label(form,text='Product').grid(row=0,column=2);purchase_product.grid(row=0,column=3,padx=5)
 purchase_qty=entry(form,'Quantity',1);purchase_cost=entry(form,'Unit cost',1,1)
 purchase_paid=entry(form,'Paid now (₹)',2)
-purchase_method=ttk.Combobox(form,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=18)
+purchase_method=ChoiceBox(form,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=18)
 purchase_method.set('Cash');ttk.Label(form,text='Payment method').grid(row=2,column=2);purchase_method.grid(row=2,column=3,padx=5)
 # V74: Grouped purchases have one supplier and one purchase header, with separate stock lines.
 v74_frame=ttk.LabelFrame(f,text='Multi-Product Purchase / Grouped History',padding=8)
@@ -1494,7 +1497,7 @@ supplier_choice=ttk.Combobox(supplier_controls,state='readonly',width=28);suppli
 ttk.Label(supplier_controls,text='Payment ₹').pack(side='left')
 supplier_payment_amount=ttk.Entry(supplier_controls,width=12);supplier_payment_amount.pack(side='left',padx=5)
 ttk.Label(supplier_controls,text='Mode').pack(side='left')
-supplier_payment_method=ttk.Combobox(supplier_controls,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=15)
+supplier_payment_method=ChoiceBox(supplier_controls,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=15)
 supplier_payment_method.set('Cash');supplier_payment_method.pack(side='left',padx=5)
 supplier_filter_row=ttk.Frame(supplier_frame)
 supplier_filter_row.pack(fill='x',before=supplier_tree,pady=(0,5))
@@ -1756,6 +1759,7 @@ def v67_edit_purchase(purchase_id):
         ttk.Button(buttons,text='SAVE & UPDATE ALL',command=save).pack(side='left',padx=8)
         ttk.Button(buttons,text='CANCEL',command=dlg.destroy).pack(side='left',padx=8)
         dlg.bind('<Escape>',lambda e:dlg.destroy())
+        locale.walk(dlg)
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Edit Purchase',str(ex),parent=root)
 
 def v67_main_purchase_double_click(event):
@@ -1823,7 +1827,7 @@ bag_form.pack(fill='x',padx=10,pady=7)
 bag_supplier=entry(bag_form,'Supplier',0)
 bag_purchase_qty=entry(bag_form,'Bags purchased (Nos)',0,1)
 bag_purchase_cost=entry(bag_form,'Purchase cost (₹)',1)
-bag_cost_mode=ttk.Combobox(bag_form,state='readonly',values=['Total purchase amount','Cost per bag'],width=24)
+bag_cost_mode=ChoiceBox(bag_form,locale,state='readonly',values=['Total purchase amount','Cost per bag'],width=24)
 bag_cost_mode.set('Total purchase amount')
 ttk.Label(bag_form,text='Cost entered as').grid(row=2,column=0,sticky='w',padx=5,pady=5)
 bag_cost_mode.grid(row=2,column=1,sticky='ew',padx=5,pady=5)
@@ -1861,7 +1865,7 @@ bag_pay=ttk.LabelFrame(bag_tab,text='Pay Bag Supplier',padding=10)
 ttk.Label(bag_pay,text='Supplier').grid(row=0,column=0,padx=5)
 bag_supplier_choice=ttk.Combobox(bag_pay,state='readonly',width=28);bag_supplier_choice.grid(row=0,column=1,padx=5)
 bag_pay_amount=entry(bag_pay,'Payment ₹',0,1)
-bag_pay_method=ttk.Combobox(bag_pay,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=16)
+bag_pay_method=ChoiceBox(bag_pay,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=16)
 bag_pay_method.set('Cash')
 ttk.Label(bag_pay,text='Method').grid(row=1,column=0,padx=5)
 bag_pay_method.grid(row=1,column=1,padx=5)
@@ -1906,7 +1910,7 @@ def refresh_bag_management():
     bid,stock,cost=bag
     sold=con.execute("SELECT COALESCE(SUM(qty),0),COALESCE(SUM(line_total),0) FROM invoice_items WHERE description='Packing Bag'").fetchone()
     bought=con.execute('SELECT COALESCE(SUM(qty),0),COALESCE(SUM(amount),0) FROM purchases WHERE product_id=?',(bid,)).fetchone()
-    bag_summary.config(text=f'Purchased: {bought[0]:,.0f} Nos    |    Sold (all saved bills): {sold[0]:,.0f} Nos    |    Available: {stock:,.0f} Nos    |    Sales: {money(sold[1])}    |    Purchase cost: {money(bought[1])}')
+    locale.update(bag_summary,f'Purchased: {bought[0]:,.0f} Nos    |    Sold (all saved bills): {sold[0]:,.0f} Nos    |    Available: {stock:,.0f} Nos    |    Sales: {money(sold[1])}    |    Purchase cost: {money(bought[1])}')
     fill(bag_sales_tree,[(d[:16].replace('T',' '),inv,cust,qty,money(amt)) for d,inv,cust,qty,amt in rows("""
         SELECT i.created,i.number,COALESCE(c.name,'Walk-in'),SUM(ii.qty),SUM(ii.line_total)
         FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
@@ -2124,7 +2128,7 @@ def refresh_daily_stock_register():
     def quantity_text(value):
         return f'{value:.4f}'.rstrip('0').rstrip('.')
     fill(stock_day_table,[(name,unit,*map(quantity_text,amounts)) for name,unit,*amounts in data])
-    stock_day_note.config(text=f'{len(data)} product(s) | Date: {day} | Each product keeps its own unit (Kg / Nos / Litre).')
+    locale.update(stock_day_note,f'{len(data)} product(s) | Date: {day} | Each product keeps its own unit (Kg / Nos / Litre).')
 
 def export_daily_stock_csv():
     day=stock_day_date.get().strip()
@@ -2214,7 +2218,7 @@ def selected_product(_=None):
     if pid:
         r=con.execute('SELECT rate,unit FROM products WHERE id=?',(pid,)).fetchone()
         _rate_snapshot=(pid,*r)
-        bill_rate_label.configure(text=f'Rate / {r[1]}')
+        locale.update(bill_rate_label,f'Rate / {r[1]}')
         bill_rate.delete(0,'end');bill_rate.insert(0,str(r[0]))
         bill_qty.delete(0,'end');bill_qty.insert(0,'1')
         if _ is not None:
@@ -2261,14 +2265,18 @@ caption(bill_items.body,'Double-click a quantity or rate to edit',14,MUTED,False
 
 billing_side=Panel(f,ui,padx=17,pady=15)
 checkout=billing_side.body
-summary_head=caption(checkout,'Bill total',17,INK)
+summary_bar=tk.Frame(checkout,bg=WHITE)
+summary_head=caption(summary_bar,'Bill total',17,INK)
+summary_head.pack(side='left')
+output_options=Action(summary_bar,ui,'English  ·  A6',locale.choose,kind='soft',pad=7,size=13,height=29)
+output_options.pack(side='right')
 total_lbl=caption(checkout,'₹0.00',32,BLUE)
 payment_box=tk.Frame(checkout,bg=WHITE)
 payment_box.columnconfigure(0,weight=1)
 payment_box.columnconfigure(1,weight=1)
 caption(payment_box,'Method').grid(row=0,column=0,sticky='w',pady=(0,5))
 caption(payment_box,'Paid now (₹)').grid(row=0,column=1,sticky='w',padx=(7,0),pady=(0,5))
-bill_method=ttk.Combobox(payment_box,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=10)
+bill_method=ChoiceBox(payment_box,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=10)
 bill_method.set('Cash')
 bill_method.grid(row=1,column=0,sticky='ew')
 paid_text=tk.StringVar(value='0')
@@ -2300,7 +2308,10 @@ Action(draft_actions,ui,'Save draft',lambda:save_bill_draft(),kind='link',pad=6,
 Action(draft_actions,ui,'Resume draft',lambda:resume_bill_draft(),kind='link',pad=6,height=34,size=14).pack(side='right',expand=True)
 last_actions=tk.Frame(f,bg=BG)
 last_bill_text=tk.StringVar(value='Last saved bill')
-tk.Label(last_actions,textvariable=last_bill_text,fg=MUTED,bg=BG,font=ui.font(14,'bold')).pack(side='left')
+last_label=tk.Label(last_actions,textvariable=last_bill_text,fg=MUTED,bg=BG,font=ui.font(14,'bold'))
+last_label.pack(side='left')
+locale.watch(last_label,last_bill_text)
+locale.watch(stock_label,available_stock)
 Action(last_actions,ui,'Print last bill',lambda:print_last_saved_bill(),kind='line',background=BG,
        size=14,glyph='print').pack(side='right')
 Action(last_actions,ui,'WhatsApp last bill',lambda:share_last_bill_quick(),kind='line',
@@ -2356,7 +2367,7 @@ def layout_bill(event=None):
         save_print_btn.pack(fill='x',pady=(px(8),0))
     if wide:
         checkout.rowconfigure(3,weight=1)
-        summary_head.grid(row=0,sticky='w')
+        summary_bar.grid(row=0,sticky='ew')
         total_lbl.grid(row=1,sticky='w',pady=(0,px(10)))
         payment_box.grid(row=2,sticky='ew')
         pay_action.grid(row=3,sticky='ew',pady=px(8))
@@ -2365,7 +2376,7 @@ def layout_bill(event=None):
         draft_actions.grid(row=6,sticky='ew',pady=(px(6),0))
     else:
         checkout.columnconfigure(1,weight=1)
-        summary_head.grid(row=0,column=0,sticky='w')
+        summary_bar.grid(row=0,column=0,sticky='ew')
         total_lbl.grid(row=1,column=0,sticky='w')
         payment_box.grid(row=0,column=1,rowspan=2,sticky='ew',padx=(px(12),0))
         pay_action.grid(row=2,column=1,sticky='ew',padx=(px(12),0))
@@ -2391,19 +2402,19 @@ def refresh_account_preview(*_):
     try:
         paid=currency(paid_text.get() or '0')
     except ValueError:
-        title.configure(text='Payment')
-        value.configure(text='Check amount',fg='#AC3423')
+        locale.update(title,'Payment')
+        locale.update(value,'Check amount',fg='#AC3423')
         account_preview.set('Check the payment amount. Use up to two decimal places.')
         return
     balance=round(due+current-credit-paid,2)
     status=f'Due after payment  {money(balance)}' if balance>=0 else f'Advance after payment  {money(-balance)}'
     if cid:
         account_preview.set(f'Previous due  {money(due)}     •     Previous advance  {money(credit)}     •     {status}')
-        title.configure(text='Due after payment' if balance>=0 else 'Advance balance')
+        locale.update(title,'Due after payment' if balance>=0 else 'Advance balance')
     else:
         account_preview.set('Walk-in customer     •     '+('Full payment required' if balance else 'Paid in full'))
-        title.configure(text='Balance due' if balance>=0 else 'Excess payment')
-    value.configure(text=money(abs(balance)),fg='#A34B08' if balance>0 or (balance<0 and not cid) else GREEN)
+        locale.update(title,'Balance due' if balance>=0 else 'Excess payment')
+    locale.update(value,money(abs(balance)),fg='#A34B08' if balance>0 or (balance<0 and not cid) else GREEN)
     size_checkout()
 
 paid_text.trace_add('write',refresh_account_preview)
@@ -2412,7 +2423,7 @@ def render_cart():
     fill(cart_tree,[(x['name'],str(x['qty']).removesuffix('.0'),money(x['rate']),
                      str(x['tax']).removesuffix('.0'),money(x['total'])) for x in cart])
     fit_cart()
-    item_count.configure(text=f'Items  ({len(cart)})')
+    locale.update(item_count,f'Items  ({len(cart)})')
     total_lbl.config(text=money(cart_total()))
     refresh_account_preview()
     stock_preview()
@@ -2604,7 +2615,7 @@ field_headers(bar,('Unpaid invoice','Amount (₹)','Method'))
 bar.columnconfigure(0,weight=1)
 payment_invoice=ttk.Combobox(bar,state='readonly',width=28)
 payment_amount=ttk.Entry(bar,width=11)
-payment_method=ttk.Combobox(bar,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=13)
+payment_method=ChoiceBox(bar,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=13)
 payment_method.set('UPI')
 for col,widget in enumerate((payment_invoice,payment_amount,payment_method)):
     widget.grid(row=1,column=col,padx=5,sticky='ew')
@@ -2684,13 +2695,13 @@ def view_old_bill(event=None):
     if not inv:return messagebox.showerror('Missing record','Invoice record not found in database.')
     number,created,customer,phone,subtotal,tax,total,paid=inv
     win=tk.Toplevel(root)
-    win.title(f'Invoice  {number}')
+    win.title(locale.text('Invoice')+'  '+number)
     width=min(ui.px(910),win.winfo_screenwidth()-32)
     height=min(ui.px(630),win.winfo_screenheight()-95)
     win.geometry(f'{width}x{height}')
     win.minsize(min(width,ui.px(690)),min(height,ui.px(410)))
     header=ttk.Frame(win,padding=14);header.pack(fill='x')
-    ttk.Label(header,text=f'Invoice  {number}',font=ui.font(22,'bold'),foreground=INK).pack(anchor='w')
+    ttk.Label(header,text=locale.text('Invoice')+'  '+number,font=ui.font(22,'bold'),foreground=INK).pack(anchor='w')
     details=ttk.Label(header,text=f'{created.replace("T"," ")}     {customer}     {phone}',wraplength=width-40)
     details.pack(anchor='w',pady=(6,0))
     controls=ttk.Frame(win,padding=10)
@@ -2723,9 +2734,10 @@ def view_old_bill(event=None):
         tr.insert('','end',values=(desc,display_qty,f'{rate:,.2f}',f'{gst:g}',f'{amount:,.2f}'))
     ttk.Button(controls,text='Open PDF',command=lambda:open_old_bill_pdf(iid)).pack(side='left',padx=5)
     ttk.Button(controls,text='Recreate PDF',style='Soft.TButton',command=lambda:regenerate_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='Print preview',style='Soft.TButton',command=lambda:preview_thermal_pdf(iid)).pack(side='left',padx=4)
+    ttk.Button(controls,text='Print preview',style='Soft.TButton',command=lambda:preview_print_pdf(iid)).pack(side='left',padx=4)
     ttk.Button(controls,text='Print again',command=lambda:print_old_bill_pdf(iid)).pack(side='left',padx=5)
     ttk.Button(controls,text='Close',style='Soft.TButton',command=win.destroy).pack(side='right',padx=5)
+    locale.walk(win)
 
 def existing_or_rebuilt_pdf(iid):
     path=pdf_location(iid)
@@ -2827,7 +2839,7 @@ def refresh_profit_loss():
     if end:ex_conditions.append('substr(created,1,10)<=?');ex_params.append(end)
     ex_where=(' WHERE '+' AND '.join(ex_conditions)) if ex_conditions else ''
     expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses'+ex_where,tuple(ex_params)).fetchone()[0]
-    pl_summary.config(text=f'Sales Revenue: {money(revenue)}     Estimated Cost of Goods Sold: {money(cogs)}\n'
+    locale.update(pl_summary,f'Sales Revenue: {money(revenue)}     Estimated Cost of Goods Sold: {money(cogs)}\n'
         f'Estimated Gross Profit: {money(revenue-cogs)}     Recorded Expenses: {money(expenses)}\n'
         f'Estimated Net Profit / Loss: {money(revenue-cogs-expenses)}')
 ttk.Button(pl_filters,text='View Profit & Loss',command=refresh_profit_loss).pack(side='left',padx=10)
@@ -2840,7 +2852,7 @@ def refresh_reports():
     account_received=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
     expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses').fetchone()[0]
     data,due,advance=balance_totals()
-    summary.config(text=f'Sales {money(sales[0])}     Received {money(sales[1]+account_received)}     Expenses {money(expenses)}\n'
+    locale.update(summary,f'Sales {money(sales[0])}     Received {money(sales[1]+account_received)}     Expenses {money(expenses)}\n'
                         f'Outstanding {money(due)}     Customer advances {money(advance)}')
     fill(reports_ledger_tree,[(n,p,money(s),money(paid),money(due)) for n,p,s,paid,due in data])
 actions=ttk.Frame(f,padding=8);actions.pack(fill='x')
@@ -2868,10 +2880,23 @@ def add_expense():
             win.destroy();refresh_reports()
         except ValueError as ex:messagebox.showerror('Error',str(ex))
     ttk.Button(win,text='Save Expense',command=save).grid(row=2,column=1,pady=12)
+    locale.walk(win)
 for name,func in [('Export Customer Ledger CSV',export_csv),('Backup Database',backup),('Add Expense',add_expense)]:ttk.Button(actions,text=name,command=func).pack(side='left',padx=8)
 
 # Editable shop identity; saved locally in the billing database.
 f=tabs['Shop Settings']
+prefs_bar=ttk.Frame(f)
+prefs_bar.pack(fill='x',padx=15,pady=(14,0))
+ttk.Button(prefs_bar,text='Language & print',command=locale.choose).pack(side='left')
+language_summary=ttk.Label(prefs_bar)
+language_summary.pack(side='left',padx=12)
+def refresh_preferences():
+    app='தமிழ்' if billing_options.app_language=='ta' else 'English'
+    bill='தமிழ்' if billing_options.bill_language=='ta' else 'English'
+    locale.update(language_summary,locale.text('App language')+'  '+app+'     |     '+
+                  locale.text('Bill language')+'  '+bill+'     |     '+billing_options.paper)
+    output_options.set(text=bill+'  ·  '+billing_options.paper)
+ui.listen(refresh_preferences)
 ttk.Label(f,text='Shop details shown at the top of every printed bill',font=ui.font(17,'bold')).pack(anchor='w',padx=15,pady=12)
 settings_frame=ttk.Frame(f,padding=12);settings_frame.pack(fill='x')
 settings_inputs={}
@@ -2900,26 +2925,7 @@ def pdf_location(iid):
     number,name,cid=inv
     folder=DATA/'Customer_Bills'/f'{safe_folder(name)}_{cid}'
     folder.mkdir(parents=True,exist_ok=True)
-    return folder/(safe_folder(number)+'.pdf')
-
-def draw_invoice_watermark(canvas, doc):
-    """Diagonal full-page AS COCONUT TRADERS watermark on every PDF page."""
-    canvas.saveState()
-    page_w,page_h=doc.pagesize
-    canvas.translate(page_w/2,page_h/2)
-    canvas.rotate(43)
-    # Keep the watermark pale even in PDF viewers/printers that ignore alpha.
-    # Important: setFillColor must precede setFillAlpha, because some
-    # ReportLab versions reset alpha when setting a new fill colour.
-    canvas.setFillColor(colors.HexColor('#D8E8DF'))
-    try:
-        canvas.setFillAlpha(0.30)
-    except (AttributeError, TypeError):
-        # Already a very light green if transparency is unsupported.
-        pass
-    canvas.setFont('Helvetica-Bold',43)
-    canvas.drawCentredString(0,0,'AS COCONUT TRADERS')
-    canvas.restoreState()
+    return folder/(safe_folder(number)+billing_options.suffix+'.pdf')
 
 def invoice_items_with_units(iid):
     """Resolve the product unit for each saved invoice line, including old bills.
@@ -2941,10 +2947,10 @@ def receipt_data(iid):
     """Combine the original opening balance and only payments linked to this bill."""
     inv=con.execute("""SELECT i.number,i.created,COALESCE(c.name,'Walk-in Customer'),
         COALESCE(c.phone,''),COALESCE(c.address,''),COALESCE(c.gstin,''),
-        i.subtotal,i.tax_total,i.total,i.paid,i.opening_due,i.opening_advance
+        i.subtotal,i.tax_total,i.total,i.paid,i.opening_due,i.opening_advance,i.customer_id
         FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?""",(iid,)).fetchone()
     if not inv:raise ValueError('Invoice not found')
-    number,created,name,phone,address,gstin,sub,tax,total,paid,due,advance=inv
+    number,created,name,phone,address,gstin,sub,tax,total,paid,due,advance,customer_id=inv
     items=invoice_items_with_units(iid)
     extra=con.execute("""SELECT COALESCE(SUM(cp.amount),0) FROM customer_payments cp
         JOIN invoices i ON i.customer_id=cp.customer_id WHERE i.id=? AND cp.reference=?""",
@@ -2967,7 +2973,7 @@ def receipt_data(iid):
     if paid-initial>0.005:amounts.append(('Later receipts',-round(paid-initial,2)))
     amounts.append(('Available advance' if net<0 else 'Pending to pay',abs(net)))
     return dict(number=number,created=created,name=name,phone=phone,address=address,
-                gstin=gstin,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
+                gstin=gstin,walkin=customer_id is None,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
 
 def receipt_logo():
     """Use the configured or bundled original artwork, including older file names."""
@@ -2990,193 +2996,18 @@ def receipt_logo():
             continue
     raise FileNotFoundError('Original shop logo missing or damaged. Choose the original PNG under Shop Settings.')
 
-def _receipt_wrap(text,width,measure):
-    """Wrap by actual glyph widths, including single long invoice codes or names."""
-    lines=[]
-    line=''
-    for word in str(text).split():
-        candidate=(line+' '+word).strip()
-        if measure(candidate)<=width:
-            line=candidate
-            continue
-        if line:lines.append(line)
-        line=''
-        for letter in word:
-            if line and measure(line+letter)>width:
-                lines.append(line)
-                line=''
-            line+=letter
-    return lines+[line] if line else lines or ['']
-
-def _render_receipt(iid,output=None,monochrome=False):
-    """Lay out the colour PDF, thermal print and WhatsApp image in the same 80 mm frame."""
-    from functools import lru_cache
-    from PIL import Image, ImageDraw, ImageFont
-    from reportlab.lib.utils import ImageReader
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.pdfgen.canvas import Canvas
-    d=receipt_data(iid)
-    width=80*mm
-    margin=4.5*mm
-    usable=width-2*margin
-    scale=4  # pixels per PDF point for the WhatsApp image and shaped Tamil text
-    green='#09533F' if not monochrome else '#000000'
-    ink='#172F29' if not monochrome else '#000000'
-    accent='#BC923B' if not monochrome else '#000000'
-    muted='#475E55' if not monochrome else '#000000'
-    pale='#E9F4EE' if not monochrome else '#FFFFFF'
-    windows=Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'
-    linux=Path('/usr/share/fonts/truetype')
-
-    @lru_cache(None)
-    def fonts(size,bold,tamil):
-        if tamil:
-            candidates=(windows/('NirmalaB.ttf' if bold else 'Nirmala.ttf'),
-                        windows/('lathab.ttf' if bold else 'latha.ttf'),
-                        linux/'noto'/('NotoSansTamil-Bold.ttf' if bold else 'NotoSansTamil-Regular.ttf'))
-        else:
-            candidates=(windows/('arialbd.ttf' if bold else 'arial.ttf'),
-                        linux/'dejavu'/('DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf'))
-        for path in candidates:
-            if not path.is_file():continue
-            try:
-                font=ImageFont.truetype(str(path),round(size*scale))
-                # Pillow shapes Tamil syllables before embedding them as images.
-                if tamil:return font,None
-                face='ASCTBold' if bold else 'ASCTBody'
-                if face not in pdfmetrics.getRegisteredFontNames():
-                    pdfmetrics.registerFont(TTFont(face,str(path)))
-                return font,face
-            except OSError:continue
-        if tamil:raise ValueError('Install a Tamil font such as Nirmala UI or Noto Sans Tamil to print this bill.')
-        return ImageFont.load_default(size=round(size*scale)),'Helvetica-Bold' if bold else 'Helvetica'
-
-    def runs(text,size,bold):
-        for part in re.findall(r'[\u0b80-\u0bff]+|[^\u0b80-\u0bff]+',text):
-            font,face=fonts(size,bold,'\u0b80'<=part[0]<='\u0bff')
-            span=font.getlength(part)/scale
-            if face:span=max(span,pdfmetrics.stringWidth(part,face,size))
-            yield part,font,face,span
-
-    # Coordinates are measured down from the top. Final page height is known
-    # only once every address, line item and balance has been measured.
-    with Image.open(receipt_logo()) as original:
-        logo=original.convert('RGBA')
-    if monochrome:
-        white=Image.new('L',logo.size,255)
-        white.paste(logo.convert('L'),mask=logo.getchannel('A'))
-        logo=white
-    factor=min(33*mm/logo.width,17*mm/logo.height)
-    lw,lh=logo.width*factor,logo.height*factor
-    top=3*mm
-    y=top+lh+2
-    boxes=[]
-    text_runs=[]
-
-    def rule(color=accent,thickness=.7):
-        nonlocal y
-        y+=3
-        boxes.append((margin,y,usable,thickness,color))
-        y+=thickness+3
-
-    def row(left,right=None,size=8,bold=False,color=ink,background=None,
-            detail=False,center=False,padding=1):
-        nonlocal y
-        def measure(s):
-            return sum(run[-1] for run in runs(s,size,bold))
-        inset=3 if background else 1
-        start=margin+inset
-        end=width-start
-        space=end-start
-        if right is None:
-            columns=[(left,start,space,'center' if center else 'left')]
-        elif detail:
-            columns=[(left,start,47,'left'),(right,start+51,space-51,'left')]
-        else:
-            amount_width=min(space*.58,measure(right)+1)
-            columns=[(left,start,space-amount_width-5,'left'),(right,end-amount_width,amount_width,'right')]
-        line_height=size*1.35
-        count=1
-        for value,x,limit,align in columns:
-            lines=_receipt_wrap(value,limit,measure)
-            count=max(count,len(lines))
-            for n,line in enumerate(lines):
-                offset=x
-                if align=='right':offset+=limit-measure(line)
-                if align=='center':offset+=(limit-measure(line))/2
-                baseline=y+padding+size+n*line_height
-                for part,font,face,span in runs(line,size,bold):
-                    text_runs.append((offset,baseline,part,font,face,size,color))
-                    offset+=span
-        height=count*line_height+2*padding
-        if background:boxes.append((margin,y,usable,height,background))
-        y+=height
-
-    row(setting('shop_name') or 'AS COCONUT TRADERS',size=10,bold=True,color=green,center=True)
-    for key in ('phone','address','website','gstin'):
-        value=setting(key).strip()
-        if value:
-            row(('GSTIN  ' if key=='gstin' else '')+value,size=7.5 if key=='phone' else 7,
-                bold=key=='phone',center=True,padding=.25)
-    rule()
-    row('SALES BILL',d['number'],bold=True,color=green)
-    for label,value in [('Date',d['created'][:16].replace('T',' ')),('Customer',d['name']),
-                        ('Phone',d['phone']),('Address',d['address']),('GSTIN',d['gstin'])]:
-        if value:row(label,value,size=7.5,detail=True,bold=label=='Customer',padding=.5)
-    y+=4
-    row('ITEM','AMOUNT (Rs.)',size=7,bold=True,color=green,background=pale,padding=3)
-    for idx,(desc,qty,rate,tax,amount,unit) in enumerate(d['items'],1):
-        y+=3
-        row(f'{idx}. {desc}',f'{amount:,.2f}',bold=True)
-        quantity=f'{qty:,.6f}'.rstrip('0').rstrip('.')
-        row(f'{quantity} {unit}  x  {rate:,.2f}'+(f'  +  {tax:g}% GST' if tax else ''),size=7.5,color=muted)
-    rule()
-    for label,amount in d['amounts'][:-1]:
-        row(label,('- ' if amount<0 else '')+f'{abs(amount):,.2f}',bold=label=='Bill total')
-    y+=3
-    label,amount=d['amounts'][-1]
-    row(label,f'Rs. {amount:,.2f}',size=9,bold=True,color='#FFFFFF',background=green,padding=4)
-    y+=6
-    row('Thank you for your business!',size=8.5,bold=True,color=green,center=True)
-    height=y+3*mm
-    if output is None:
-        image=Image.new('RGB',(round(width*scale),round(height*scale)),'white')
-        draw=ImageDraw.Draw(image)
-        logo=logo.resize((round(lw*scale),round(lh*scale)),Image.Resampling.LANCZOS)
-        image.paste(logo,((image.width-logo.width)//2,round(top*scale)),logo)
-        for x,y,w,h,color in boxes:
-            draw.rectangle((round(x*scale),round(y*scale),round((x+w)*scale),round((y+h)*scale)),fill=color)
-        for x,y,part,font,face,size,color in text_runs:
-            draw.text((round(x*scale),round(y*scale)),part,font=font,anchor='ls',fill=color)
-        return image
-
-    pdf=Canvas(str(output),pagesize=(width,height),pageCompression=1)
-    pdf.setTitle((setting('shop_name') or 'AS COCONUT TRADERS')+' - '+d['number'])
-    pdf.drawImage(ImageReader(logo),(width-lw)/2,height-top-lh,width=lw,height=lh,mask='auto')
-    for x,y,w,h,color in boxes:
-        pdf.setFillColor(colors.HexColor(color))
-        pdf.rect(x,height-y-h,w,h,fill=1,stroke=0)
-    for x,y,part,font,face,size,color in text_runs:
-        if face:
-            pdf.setFont(face,size)
-            pdf.setFillColor(colors.HexColor(color))
-            pdf.drawString(x,height-y,part)
-        else:
-            left,asc,right,desc=font.getbbox(part,anchor='ls')
-            glyph=Image.new('RGBA',(max(1,right-left),max(1,desc-asc)))
-            ImageDraw.Draw(glyph).text((-left,-asc),part,font=font,anchor='ls',fill=color)
-            pdf.drawImage(ImageReader(glyph),x+left/scale,height-y-desc/scale,
-                          width=glyph.width/scale,height=glyph.height/scale,mask='auto')
-    pdf.save()
+def layout_invoice(iid,monochrome=False):
+    shop={key:setting(key).strip() for key in ('shop_name','phone','address','website','gstin')}
+    return Bill(receipt_data(iid),shop,receipt_logo(),billing_options.paper,
+                billing_options.bill_language,monochrome)
 
 def receipt_pdf_render(iid,output,monochrome=False):
-    _render_receipt(iid,output,monochrome)
+    layout_invoice(iid,monochrome).save(output)
 
 def save_invoice_pdf(iid, force=False):
     path=pdf_location(iid)
     if path.is_file() and path.stat().st_size>0 and not force:return path
-    fd,tmp=tempfile.mkstemp(prefix='thermal_bill_',suffix='.pdf',dir=str(path.parent));os.close(fd)
+    fd,tmp=tempfile.mkstemp(prefix='asct_bill_',suffix='.pdf',dir=str(path.parent));os.close(fd)
     temp_path=Path(tmp)
     try:
         receipt_pdf_render(iid,temp_path)
@@ -3188,14 +3019,14 @@ def save_invoice_pdf(iid, force=False):
         if temp_path.exists():temp_path.unlink()
 
 def premium_bill_image(iid):
-    return _render_receipt(iid)
+    return layout_invoice(iid).combined_image()
 
 def whatsapp_bill_image(iid):
     """Temporary colour PNG; permanent invoice archive remains PDF only."""
     im=premium_bill_image(iid)
     out=Path(tempfile.gettempdir())/'AS_Coconut_Traders_WhatsApp'
     out.mkdir(parents=True,exist_ok=True)
-    path=out/(safe_folder(receipt_data(iid)['number'])+'.png')
+    path=out/(safe_folder(receipt_data(iid)['number'])+billing_options.suffix+'.png')
     im.save(path,format='PNG',optimize=True)
     return path
 
@@ -3203,11 +3034,11 @@ def open_pdf(path):
     if os.name=='nt':os.startfile(str(path))
     else:webbrowser.open(path.as_uri())
 
-def thermal_pdf(iid):
+def print_copy_pdf(iid):
     """Build a temporary print copy without altering the original colour archive."""
-    out=Path(tempfile.gettempdir())/'AS_Coconut_Traders_Thermal_Print'
+    out=Path(tempfile.gettempdir())/'AS_Coconut_Traders_Print'
     out.mkdir(parents=True,exist_ok=True)
-    prefix=safe_folder(receipt_data(iid)['number'])+'_BW_'
+    prefix=safe_folder(receipt_data(iid)['number'])+billing_options.suffix+'_BW_'
     with tempfile.NamedTemporaryFile(dir=out,prefix=prefix,suffix='.pdf',delete=False) as temp:
         target=Path(temp.name)
     try:
@@ -3217,22 +3048,22 @@ def thermal_pdf(iid):
         target.unlink(missing_ok=True)
         raise
 
-def preview_thermal_pdf(iid):
-    try:open_pdf(thermal_pdf(iid))
+def preview_print_pdf(iid):
+    try:open_pdf(print_copy_pdf(iid))
     except Exception as ex:messagebox.showerror('Print preview',str(ex))
 
 def print_pdf(path, iid=None):
-    """Print using the same monochrome layout as the 80 mm preview."""
-    if iid is None:raise ValueError('Invoice ID required for thermal print')
-    target=thermal_pdf(iid)
-    if os.name=='nt':
-        try:
-            os.startfile(str(target),'print')
-            return
-        except OSError:
-            pass  # Some Windows PDF viewers do not register a shell print action.
-    open_pdf(target)
-    messagebox.showinfo('Print from PDF','Direct printing is unavailable. In the PDF viewer, select Print, 80 mm paper and Actual size.')
+    """Send one fresh copy. Only fall back before a job has started."""
+    if iid is None:raise ValueError('Invoice ID required for printing')
+    bill=layout_invoice(iid,monochrome=True)
+    try:
+        asct_printer.print_pages(bill.images(),bill.paper,'ASCT '+bill.number)
+    except asct_printer.PrinterUnavailable:
+        open_pdf(print_copy_pdf(iid))
+        messagebox.showinfo('Print from PDF',
+            f'நேரடியாக அச்சிட முடியவில்லை. PDF-ல் {bill.paper} தாளைத் தேர்ந்தெடுத்து Actual size-ல் அச்சிடுங்கள்.'
+            if billing_options.app_language=='ta' else
+            f'Direct printing is unavailable. In the PDF viewer, select Print, {bill.paper} paper and Actual size.')
 
 def open_selected_pdf():
     sel=history_tree.selection()
@@ -3252,7 +3083,7 @@ def print_selected_pdf():
     except Exception as ex:messagebox.showerror('Print error',str(ex))
 
 def print_invoice(iid):
-    preview_thermal_pdf(iid)
+    preview_print_pdf(iid)
 
 def share_invoice_whatsapp(iid):
     """Create a colour PNG and open the customer's WhatsApp chat for manual attachment."""
@@ -3283,6 +3114,17 @@ def share_invoice_whatsapp(iid):
 RECYCLE_PDFS=DATA/'Recycle_Bin_PDFs'
 RECYCLE_PDFS.mkdir(parents=True,exist_ok=True)
 
+PDF_SUFFIXES=('', '_A6_EN','_A6_TA','_A5_EN','_A5_TA')
+
+def archived_files(iid,data,original,trashed):
+    # A pre-upgrade archive has a single pair of paths. Later archives may
+    # also have size and language variants of the same invoice number.
+    if trashed:yield Path(original),Path(trashed)
+    for suffix in data.get('pdf_variants',[]):
+        if suffix not in PDF_SUFFIXES:continue
+        name=safe_folder(data['invoice'][1])+suffix+'.pdf'
+        yield Path(original).with_name(name), RECYCLE_PDFS/f'{iid}_{name}'
+
 def recycle_invoice(iid):
     inv=con.execute('SELECT * FROM invoices WHERE id=?',(iid,)).fetchone()
     if not inv:raise ValueError('Invoice not found or already deleted')
@@ -3292,8 +3134,11 @@ def recycle_invoice(iid):
     # Match by invoice number AND customer to avoid touching unrelated advances.
     linked_advances=rows('SELECT * FROM customer_payments WHERE customer_id=? AND reference=?',
                          (inv[2],'Advance received with '+inv[1])) if inv[2] is not None else []
-    payload=json.dumps({'invoice':inv,'items':items,'payments':payments,'linked_advances':linked_advances},ensure_ascii=False)
     original=pdf_location(iid)
+    variants=[suffix for suffix in PDF_SUFFIXES if suffix!=billing_options.suffix and
+              original.with_name(safe_folder(inv[1])+suffix+'.pdf').is_file()]
+    data={'invoice':inv,'items':items,'payments':payments,'linked_advances':linked_advances,'pdf_variants':variants}
+    payload=json.dumps(data,ensure_ascii=False)
     trashed=RECYCLE_PDFS/(f'{iid}_'+original.name)
     now=datetime.now()
     archived=con.execute('SELECT invoice_number FROM deleted_invoices WHERE invoice_id=?',(iid,)).fetchone()
@@ -3318,8 +3163,8 @@ def recycle_invoice(iid):
             con.executemany('DELETE FROM customer_payments WHERE id=?',[(a[0],) for a in linked_advances])
         con.execute('DELETE FROM invoice_items WHERE invoice_id=?',(iid,))
         con.execute('DELETE FROM invoices WHERE id=?',(iid,))
-    if original.is_file():
-        try:shutil.move(str(original),str(trashed))
+    for source,target in archived_files(iid,data,original,trashed if original.is_file() else ''):
+        try:shutil.move(str(source),str(target))
         except OSError as ex:messagebox.showwarning('PDF move failed',f'Invoice was archived, but PDF could not be moved: {ex}')
 
 def restore_invoice(iid):
@@ -3348,18 +3193,18 @@ def restore_invoice(iid):
         for advance_payment in data.get('linked_advances',[]):
             restore_child('customer_payments',advance_payment)
         con.execute('DELETE FROM deleted_invoices WHERE invoice_id=?',(iid,))
-    if record[2] and Path(record[2]).is_file():
+    for target,source in archived_files(iid,data,record[1],record[2]):
         try:
-            target=Path(record[1]);target.parent.mkdir(parents=True,exist_ok=True)
-            if not target.exists():shutil.move(record[2],str(target))
+            target.parent.mkdir(parents=True,exist_ok=True)
+            if source.is_file() and not target.exists():shutil.move(str(source),str(target))
         except OSError as ex:messagebox.showwarning('PDF restore',f'Invoice restored, but PDF move failed: {ex}')
 
 def permanently_delete_invoice(iid):
-    record=con.execute('SELECT pdf_trashed FROM deleted_invoices WHERE invoice_id=?',(iid,)).fetchone()
+    record=con.execute('SELECT payload,pdf_original,pdf_trashed FROM deleted_invoices WHERE invoice_id=?',(iid,)).fetchone()
     if not record:raise ValueError('Archived invoice not found')
     with con:con.execute('DELETE FROM deleted_invoices WHERE invoice_id=?',(iid,))
-    if record[0]:
-        try:Path(record[0]).unlink(missing_ok=True)
+    for _,source in archived_files(iid,json.loads(record[0]),record[1],record[2]):
+        try:source.unlink(missing_ok=True)
         except OSError:pass
 
 def purge_expired_recycle():
@@ -3610,6 +3455,7 @@ def edit_stock_cell(event):
         except (ValueError,sqlite3.Error,OSError) as ex:messagebox.showerror('Update failed',str(ex),parent=dialog)
     ttk.Button(box,text='Save change',command=apply).pack(pady=8)
     dialog.bind('<Return>',lambda e:apply());dialog.bind('<Escape>',lambda e:dialog.destroy())
+    locale.walk(dialog)
 product_tree.bind('<Double-1>',edit_stock_cell)
 
 def filter_bill_customers(*_):
@@ -3671,7 +3517,7 @@ def resume_bill_draft():
             if not r:raise ValueError('The customer in this draft no longer exists.')
             customer=f'{cid} | {r[0]}'
         method=data.get('method','Cash')
-        if method not in bill_method['values']:raise ValueError('Unknown payment method.')
+        if method not in bill_method.codes:raise ValueError('Unknown payment method.')
         amount=currency(data.get('paid') or '0')
         editor=_active_cart_editor.get('finish')
         if editor:editor(save=False)
@@ -3708,7 +3554,9 @@ def quick_customer_payment():
 # Low stock thresholds are UI-only alerts; they do not alter inventory.
 low_stock_bar=ttk.Frame(tabs['Products & Stock']);low_stock_bar.pack(fill='x',padx=10,pady=3)
 low_stock_text=tk.StringVar()
-ttk.Label(low_stock_bar,textvariable=low_stock_text,foreground='#A14D13').pack(side='left')
+low_label=ttk.Label(low_stock_bar,textvariable=low_stock_text,foreground='#A14D13')
+low_label.pack(side='left')
+locale.watch(low_label,low_stock_text)
 low_stock_threshold=tk.StringVar(value='10')
 ttk.Label(low_stock_bar,text='Alert below:').pack(side='left',padx=(18,4))
 ttk.Entry(low_stock_bar,textvariable=low_stock_threshold,width=8).pack(side='left')
@@ -4157,6 +4005,7 @@ nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
 root.bind('<F2>',lambda event:nb.select(tab_pages['New Bill']))
 highlight_active_tab()
 refresh_clock()
+ui.listen(locale.apply)
 if __name__ == '__main__':
     try:
         if os.name=='nt':root.state('zoomed')

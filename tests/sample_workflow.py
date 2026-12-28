@@ -1,3 +1,4 @@
+from reportlab.lib.units import mm
 import traceback
 results=[]
 def check(name, fn):
@@ -58,8 +59,13 @@ def test_pdf():
  from PIL import Image
  im=premium_bill_image(test_iid);assert isinstance(im,Image.Image) and im.width>0
  from pypdf import PdfReader
- output=PdfReader(p).pages[0].extract_text()
- for unit in ('Kg','Nos'):assert unit in output,output[:1000]
+ pages=PdfReader(p).pages
+ equal(len(pages),1)
+ page=pages[0]
+ assert abs(float(page.mediabox.width)/mm-105)<.01
+ assert abs(float(page.mediabox.height)/mm-148)<.01
+ output=page.extract_text()
+ for unit in ('Kg','Nos'):assert unit.lower() in output.lower(),output[:1000]
 def test_ledger():
  cid=con.execute('SELECT id FROM customers').fetchone()[0]
  due,adv=customer_account_position(cid);equal(due,19250);equal(adv,0)

@@ -184,10 +184,12 @@ class Dashboard:
         for label,glyph,color,tile,title in self.glyphs:
             image=icon(glyph,color,px(32),tile,px(6))
             self.images.append(image)
+            label._icon=image
             label.configure(image=image)
         for label,_,glyph,color,tile in self.daily:
             image=icon(glyph,color,px(28),tile,px(6))
             self.images.append(image)
+            label._icon=image
             label.configure(image=image)
         self.overview.pack_configure(padx=px(14),pady=(px(9),px(4)))
         for row in (self.cards,self.insights,self.accounts):row.pack_configure(padx=px(6))
