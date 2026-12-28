@@ -1,4 +1,4 @@
-name: V82 Windows billing app
+name: V82.1 Windows billing app
 on:
   push:
     branches: [upgrade/v82-premium]
@@ -18,6 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+          architecture: x64
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
       - name: Compile and run isolated workflows
@@ -28,12 +29,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python RUN_AUTOMATED_TESTS.py
       - name: Build Windows app with original artwork
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name AS_Coconut_Traders_Billing --icon AS_Coconut_Traders.ico --add-data "AS_Coconut_Traders_Logo.png;." --add-data "AS_Coconut_Traders_Header_Logo.png;." --add-data "Coconut_Banner.png;." --collect-all reportlab AS_Coconut_Traders_Billing.py
-      - name: Test packaged EXE with a temporary database
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --manifest ASCT.manifest --name AS_Coconut_Traders_Billing --icon AS_Coconut_Traders.ico --add-data "AS_Coconut_Traders_Logo.png;." --add-data "AS_Coconut_Traders_Header_Logo.png;." --add-data "Coconut_Banner.png;." --collect-all reportlab AS_Coconut_Traders_Billing.py
+      - name: Check embedded DPI settings and launch the packaged EXE
         run: python tests/windows_smoke.py
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82-Windows-x64
+          name: AS-Coconut-Traders-V82.1-Windows-x64
           path: dist/AS_Coconut_Traders_Billing/
           if-no-files-found: error
           retention-days: 30
@@ -46,8 +47,8 @@ jobs:
           & $compiler AS_Coconut_Traders_Setup.iss
       - name: Install in a temporary directory and launch the installed app
         run: |
-          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82 test"
-          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.1 test"
+          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.1.exe"
           $params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $dest + '"'
           $result = Start-Process -FilePath $setup.Path -ArgumentList $params -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer failed with code $($result.ExitCode)" }
@@ -57,7 +58,7 @@ jobs:
           python tests/windows_smoke.py "$dest"
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82-Setup
-          path: Installer_Output/AS_Coconut_Traders_Setup_V82.exe
+          name: AS-Coconut-Traders-V82.1-Setup
+          path: Installer_Output/AS_Coconut_Traders_Setup_V82.1.exe
           if-no-files-found: error
           retention-days: 30

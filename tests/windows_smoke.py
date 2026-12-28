@@ -5,9 +5,37 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
-import tempfile
 import sys
+import tempfile
 import time
+from xml.etree import ElementTree
+
+from PyInstaller.utils.win32.winmanifest import read_manifest_from_executable
+
+
+def check_manifest(exe):
+    # Check the resource loaded by Windows, including after installation.
+    root = ElementTree.fromstring(read_manifest_from_executable(str(exe)))
+    settings = root.find('v3:application/v3:windowsSettings',
+                         {'v3': 'urn:schemas-microsoft-com:asm.v3'})
+    assert settings is not None, 'Windows settings are missing from the EXE'
+    legacy = settings.findtext('{http://schemas.microsoft.com/SMI/2005/WindowsSettings}dpiAware')
+    modern = settings.findtext('{http://schemas.microsoft.com/SMI/2016/WindowsSettings}dpiAwareness')
+    assert legacy == 'true/pm', 'Missing DPI fallback'
+    assert modern and modern.split(',')[0].strip() == 'PerMonitorV2', 'Missing PerMonitorV2 manifest'
+
+
+def check_window_dpi(user32, handle):
+    if not hasattr(user32, 'GetWindowDpiAwarenessContext'):
+        return  # Windows versions before 10 1607 use the manifest fallback.
+    get_context = user32.GetWindowDpiAwarenessContext
+    get_context.argtypes = [wintypes.HWND]
+    get_context.restype = ctypes.c_void_p
+    awareness = user32.GetAwarenessFromDpiAwarenessContext
+    awareness.argtypes = [ctypes.c_void_p]
+    awareness.restype = ctypes.c_int
+    assert awareness(get_context(handle)) == 2, 'Billing window is not per-monitor DPI aware'
+    print('PASS per-monitor DPI awareness in the running window')
 
 
 def windows(child):
@@ -34,6 +62,7 @@ def smoke():
     app_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else stage / 'dist/AS_Coconut_Traders_Billing'
     exe = app_dir / 'AS_Coconut_Traders_Billing.exe'
     assert exe.is_file()
+    check_manifest(exe)
     for name in ('AS_Coconut_Traders_Logo.png', 'AS_Coconut_Traders_Header_Logo.png', 'Coconut_Banner.png'):
         assert (exe.parent / '_internal' / name).read_bytes() == (stage / name).read_bytes()
     user32 = ctypes.WinDLL('user32')
@@ -50,7 +79,8 @@ def smoke():
                         user32.PostMessageW(handle, 0x0111, 1, 0)  # OK
                     elif 'Daily closing reminder' in title:
                         user32.PostMessageW(handle, 0x0111, 7, 0)  # Exit without sending
-                    elif 'Premium Billing V82' in title and not seen:
+                    elif 'Premium Billing V82.1' in title and not seen:
+                        check_window_dpi(user32, handle)
                         seen = True
                         time.sleep(3)
                         user32.PostMessageW(handle, 0x0010, 0, 0)  # WM_CLOSE

@@ -144,3 +144,74 @@ def test_checkout_with_credit():
 
 
 check('account_credit_applied_once',test_checkout_with_credit)
+
+
+def test_live_zoom():
+    nav.buttons['New Bill'].invoke()
+    root.update()
+    bill_customer.set('1 | Sample Customer')
+    bill_product.set(f"{pid('Black Coconut')} | Black Coconut")
+    selected_product()
+    setentry(bill_qty,2)
+    setentry(bill_rate,60)
+    add_to_cart()
+    bill_method.set('UPI')
+    paid_text.set('35')
+    setentry(bill_qty,'3.25')
+    def state():
+        return (bill_customer.get(),bill_product.get(),bill_qty.get(),bill_rate.get(),bill_method.get(),
+                paid_text.get(),cart_total(),account_preview.get(),tuple(cart_tree.get_children()),
+                stock('Black Coconut'),con.execute('SELECT COUNT(*) FROM invoices').fetchone())
+    before=state()
+    equal(cart_total(),120)
+    errors_seen=[]
+    initial=abs(ui.font(15).cget('size'))
+    with patch.object(root,'report_callback_exception',side_effect=lambda *args:errors_seen.append(args)):
+        for control,expected in [(header.increase,110),(header.increase,120),(header.zoom,100),
+                                 (header.decrease,90),(header.zoom,100)]:
+            control.invoke()
+            root.update()
+            equal(ui.zoom,expected)
+            equal(ui.path.read_text(encoding='ascii'),str(expected))
+            equal(header.zoom.text,f'{expected}%')
+            equal(state(),before)
+            equal(page_title.get(),'New Bill')
+            assert header.zoom.winfo_ismapped()
+            if expected>100:assert abs(ui.font(15).cget('size'))>initial
+    assert not errors_seen,errors_seen
+    clear_cart()
+
+
+def test_dashboard_scaling():
+    nav.buttons['Dashboard'].invoke()
+    root.update()
+    original_dpi=ui.dpi
+    exceptions=[]
+    totals={k:w.cget('text') for k,w in metric_labels.items()}
+    with patch.object(root,'report_callback_exception',side_effect=lambda *args:exceptions.append(args)):
+        try:
+            for dpi in (120,144):
+                with patch.object(ui,'read_dpi',return_value=dpi):
+                    ui._check_monitor()
+                    root.update()
+                    equal(ui.scale,dpi/96)
+                    assert ui.font(15).metrics('linespace')<=int(style.lookup('Treeview','rowheight'))
+                    for k,w in metric_labels.items():
+                        equal(w.cget('text'),totals[k])
+                        assert w.winfo_reqwidth()<=w.winfo_width()+1,(k,dpi)
+                    for mode in (1,0):
+                        overview.selectors[mode].invoke()
+                        root.update()
+                        equal(sales_chart.days,overview.series[mode])
+                        equal(len(sales_chart.days),7)
+                        sales_chart.show(6)
+                        sales_chart.show(None)
+        finally:
+            ui.dpi=original_dpi
+            ui._apply()
+            root.update()
+    assert not exceptions,exceptions
+
+
+check('zoom_preserves_unsaved_bill',test_live_zoom)
+check('dashboard_dpi_and_trends',test_dashboard_scaling)

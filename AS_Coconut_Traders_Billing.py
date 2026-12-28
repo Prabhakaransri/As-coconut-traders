@@ -12,7 +12,11 @@ from reportlab.lib.units import mm
 # V45 build: logos/banner live next to the script, or in PyInstaller's bundle folder when packaged as an EXE.
 BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 
-APP='AS Coconut Traders | Premium Billing V82'
+from asct_dashboard import Dashboard
+from asct_display import Display, enable_native_dpi
+from asct_ui import Navigation, Header, Panel, Action, configure, GREEN, BLUE, BG, INK, MUTED, EDGE, WHITE
+enable_native_dpi()
+APP='AS Coconut Traders | Premium Billing V82.1'
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'billing.db'
@@ -385,26 +389,20 @@ def fill(tree,data):
     tree.tag_configure('alt',background='#F6F9F8')
     for i,r in enumerate(data):tree.insert('', 'end',values=r,tags=('alt',) if i%2 else ())
 
-from asct_ui import Navigation, SalesChart, configure, icon, GREEN, BG, INK, MUTED, EDGE, WHITE, FONT
-
 root=tk.Tk()
 root.title(APP)
-root.geometry(f'{min(1440,root.winfo_screenwidth()-12)}x{min(900,root.winfo_screenheight()-80)}')
-root.minsize(980,600)
-style=configure(root)
-nav=Navigation(root,BASE_DIR/'AS_Coconut_Traders_Logo.png',lambda name:nb.select(tab_pages[name]))
-header=tk.Frame(root,bg=WHITE,height=70)
-header.pack(fill='x');header.pack_propagate(False)
+ui=Display(root,DATA)
+root.geometry(f'{min(ui.px(1480),root.winfo_screenwidth()-20)}x{min(ui.px(950),root.winfo_screenheight()-80)}')
+root.minsize(920,570)
+style=configure(root,ui)
+def navigate(name):
+    nb.select(tab_pages[name])
+nav=Navigation(root,ui,BASE_DIR/'AS_Coconut_Traders_Header_Logo.png',navigate)
 page_title=tk.StringVar(value='Dashboard')
-tk.Label(header,textvariable=page_title,font=(FONT,18,'bold'),bg=WHITE,fg=INK).pack(side='left',padx=23)
-new_bill_btn=ttk.Button(header,text='+   New bill   F2',command=lambda:nb.select(tab_pages['New Bill']))
-new_bill_btn.pack(side='right',padx=(8,22))
-ttk.Button(header,text='Back up',style='Soft.TButton',command=lambda:backup()).pack(side='right',padx=4)
 today_text=tk.StringVar()
-tk.Label(header,textvariable=today_text,bg=WHITE,fg=MUTED,font=(FONT,10)).pack(side='right',padx=14)
-tk.Frame(root,height=1,bg=EDGE).pack(fill='x')
+header=Header(root,ui,page_title,today_text,nav.toggle,lambda:backup(),lambda:navigate('New Bill'))
 nb=ttk.Notebook(root,style='NoTabs.TNotebook')
-nb.pack(fill='both',expand=True,padx=(10,1),pady=(8,0))
+nb.pack(fill='both',expand=True,padx=(8,1),pady=(6,0))
 tabs={}
 tab_pages={}
 tab_canvases={}
@@ -426,20 +424,22 @@ def add_scrollable_page(name):
         available=canvas.winfo_width()
         # Some legacy forms have wide tables. Keep their actions reachable at any DPI.
         natural=content.winfo_reqwidth()
-        if name=='Dashboard':natural=750
+        if name=='Dashboard':natural=ui.px(575)
+        if name=='New Bill':natural=ui.px(685)
         width=max(available,natural)
         if width>available:
             xscroll.grid(row=1,column=0,sticky='ew')
         else:
             xscroll.grid_remove()
             canvas.xview_moveto(0)
-        canvas.itemconfigure(window,width=width)
+        if int(canvas.itemcget(window,'width'))!=width:canvas.itemconfigure(window,width=width)
         canvas.configure(scrollregion=canvas.bbox('all'))
     content.bind('<Configure>',resize_content)
     canvas.bind('<Configure>',resize_content)
     tabs[name]=content
     tab_pages[name]=page
     tab_canvases[name]=canvas
+    ui.listen(lambda:canvas.after_idle(resize_content))
     return content
 
 for name in ('Dashboard','Daily & Customer Sales','Customer Ledger','New Bill','Customers','Products & Stock','Daily Stock Register','Purchases','Packing Bags','Payments & History','Reports & Backup','Recycle Bin','Shop Settings','Profit & Loss'):
@@ -447,6 +447,9 @@ for name in ('Dashboard','Daily & Customer Sales','Customer Ledger','New Bill','
 
 def scroll_current_page(event):
     if isinstance(event.widget,(ttk.Combobox,ttk.Scrollbar,tk.Listbox,tk.Text)):return
+    if str(event.widget).startswith(str(nav.frame)):
+        nav.menu.yview_scroll(-1 if event.num==4 or event.delta>0 else 1,'units')
+        return 'break'
     direction=-1 if event.num==4 or event.delta>0 else 1
     if isinstance(event.widget,ttk.Treeview):
         start,end=event.widget.yview()
@@ -463,10 +466,10 @@ def highlight_active_tab(event=None):
     nav.highlight(name)
     page_title.set(name)
     if name=='New Bill':
-        new_bill_btn.configure(text='Save bill   Ctrl+S',command=create_invoice)
+        header.primary.set(command=create_invoice)
         refresh_account_preview()
     else:
-        new_bill_btn.configure(text='+   New bill   F2',command=lambda:nb.select(tab_pages['New Bill']))
+        header.primary.set(command=lambda:navigate('New Bill'))
     if name=='Customer Ledger':
         refresh_ledger_customers()
         refresh_ledger()
@@ -489,105 +492,15 @@ def refresh_clock():
     root.after(30000,refresh_clock)
 
 dashboard=tabs['Dashboard']
-def panel(parent,**kwargs):
-    return tk.Frame(parent,bg=WHITE,highlightbackground=EDGE,highlightthickness=1,**kwargs)
-
-def panel_title(parent,title,action=None,target=None):
-    line=tk.Frame(parent,bg=WHITE)
-    line.pack(fill='x',padx=15,pady=(12,8))
-    tk.Label(line,text=title,bg=WHITE,fg=INK,font=(FONT,12,'bold')).pack(side='left')
-    if action:
-        tk.Button(line,text=action,bg=WHITE,fg=GREEN,relief='flat',bd=0,cursor='hand2',
-                  activebackground=WHITE,activeforeground=GREEN,font=(FONT,9,'bold'),
-                  command=lambda:nb.select(tab_pages[target])).pack(side='right')
-    return line
-
-def dashboard_table(parent,cols,widths,height):
-    wrap=tk.Frame(parent,bg=WHITE)
-    wrap.pack(fill='both',expand=True,padx=12,pady=(0,10))
-    tree=ttk.Treeview(wrap,columns=cols,show='headings',height=height,selectmode='browse')
-    for i,(col,width) in enumerate(zip(cols,widths)):
-        align='e' if col in ('Total','Paid','Bill balance','Advance','Outstanding','Available') else 'w'
-        tree.column(col,width=width,minwidth=45,anchor=align)
-        tree.heading(col,text=col,anchor=align)
-    scroll=ttk.Scrollbar(wrap,orient='vertical',command=tree.yview)
-    tree.configure(yscrollcommand=scroll.set)
-    tree.pack(side='left',fill='both',expand=True)
-    scroll.pack(side='right',fill='y')
-    tree.tag_configure('alt',background='#F6F9F8')
-    return tree
-
-def overview_label(title):
-    tk.Label(dashboard,text=title,fg=MUTED,bg=BG,font=(FONT,9,'bold')).pack(anchor='w',padx=12,pady=(8,7))
-
-overview_label('ACCOUNT OVERVIEW   /   ALL TIME')
-cards=tk.Frame(dashboard,bg=BG)
-cards.pack(fill='x',padx=6)
-metric_labels={}
-for idx,(key,title,glyph,color) in enumerate([
-    ('sales','Total sales','Daily & Customer Sales',GREEN),
-    ('received','Payments received','Payments & History','#1E5D9B'),
-    ('due','Outstanding','due','#AC551E'),
-    ('extra','Customer advances','extra','#6B519A')]):
-    card=panel(cards,padx=13,pady=12)
-    card.grid(row=0,column=idx,sticky='nsew',padx=5)
-    cards.grid_columnconfigure(idx,weight=1,uniform='metrics')
-    label=tk.Label(card,text='  '+title,bg=WHITE,fg=MUTED,font=(FONT,9,'bold'),compound='left')
-    label.glyph=icon(glyph,color,19)
-    label.configure(image=label.glyph)
-    label.pack(anchor='w')
-    value=tk.Label(card,bg=WHITE,fg=color,font=(FONT,18,'bold'))
-    value.pack(anchor='w',pady=(6,0))
-    metric_labels[key]=value
-
-insights=tk.Frame(dashboard,bg=BG)
-insights.pack(fill='x',padx=6,pady=(12,0))
-insights.columnconfigure(0,weight=3,uniform='insights')
-insights.columnconfigure(1,weight=2,uniform='insights')
-chart_panel=panel(insights)
-chart_panel.grid(row=0,column=0,sticky='nsew',padx=5)
-panel_title(chart_panel,'Sales · Last 7 days','Sales reports  ›','Daily & Customer Sales')
-sales_chart=SalesChart(chart_panel)
-sales_chart.pack(fill='both',expand=True,padx=10)
-today_panel=panel(insights)
-today_panel.grid(row=0,column=1,sticky='nsew',padx=5)
-panel_title(today_panel,'Today','View history  ›','Payments & History')
-today_values=[]
-for title in ('Invoices','Sales','Collected','Purchases','Expenses'):
-    row=tk.Frame(today_panel,bg=WHITE)
-    row.pack(fill='x',padx=16,expand=True)
-    tk.Label(row,text=title,fg=MUTED,font=(FONT,10),bg=WHITE).pack(side='left')
-    value=tk.Label(row,fg=INK,bg=WHITE,font=(FONT,10,'bold'))
-    value.pack(side='right')
-    today_values.append(value)
-tk.Frame(today_panel,height=8,bg=WHITE).pack()
-recent_frame=panel(dashboard)
-recent_frame.pack(fill='x',padx=11,pady=12)
-panel_title(recent_frame,'Recent invoices','All invoices  ›','Payments & History')
-recent_tree=dashboard_table(recent_frame,('Invoice','Date','Customer','Total','Paid','Bill balance'),(165,96,190,109,109,109),5)
-recent_tree.bind('<Double-1>',lambda event:dashboard_invoice())
-recent_empty=tk.Label(recent_tree,text='Your first saved invoice will appear here.',fg=MUTED,bg=WHITE,font=(FONT,10))
-recent_actions=tk.Frame(recent_frame,bg=WHITE)
-recent_actions.pack(fill='x',padx=12,pady=(0,12))
-ttk.Button(recent_actions,text='Open invoice',command=lambda:dashboard_invoice()).pack(side='left')
-ttk.Button(recent_actions,text='Move to recycle bin',style='Danger.TButton',command=lambda:delete_dashboard_invoice()).pack(side='right')
 def dashboard_invoice():
     selected=recent_tree.selection()
     if not selected:return messagebox.showinfo('Open invoice','Select an invoice first.')
     open_old_bill_pdf(int(selected[0]))
-accounts=tk.Frame(dashboard,bg=BG)
-accounts.pack(fill='x',padx=6)
-for i in range(2):accounts.columnconfigure(i,weight=1,uniform='accounts')
-pending_frame=panel(accounts);pending_frame.grid(row=0,column=0,sticky='nsew',padx=5)
-panel_title(pending_frame,'Customer dues','Ledger  ›','Customer Ledger')
-pending_tree=dashboard_table(pending_frame,('Customer','Phone','Outstanding'),(145,108,118),4)
-advance_frame=panel(accounts);advance_frame.grid(row=0,column=1,sticky='nsew',padx=5)
-panel_title(advance_frame,'Customer advances','Ledger  ›','Customer Ledger')
-advance_tree=dashboard_table(advance_frame,('Customer','Phone','Advance'),(145,108,118),4)
-stock_frame=panel(dashboard)
-stock_frame.pack(fill='x',padx=11,pady=12)
-panel_title(stock_frame,'Available stock','Manage stock  ›','Products & Stock')
-dashboard_stock=dashboard_table(stock_frame,('Product','Unit','Available'),(380,140,190),7)
+
+overview=Dashboard(dashboard,ui,navigate,money,dashboard_invoice,lambda:delete_dashboard_invoice())
+metric_labels=overview.metrics
+recent_tree=overview.recent
+sales_chart=overview.chart
 
 def balance_totals():
     balances=customer_account_totals()
@@ -600,44 +513,47 @@ def refresh_dashboard():
     sales,received=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0) FROM invoices').fetchone()
     received+=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
     balances,due,advance=balance_totals()
-    for key,val in [('sales',sales),('received',received),('due',due),('extra',advance)]:
-        metric_labels[key].configure(text=money(val),font=(FONT,18 if len(money(val))<13 else 13,'bold'))
-    fill(pending_tree,[(name,phone,money(balance)) for name,phone,_,_,balance in balances if round(balance,2)>0])
-    fill(advance_tree,[(name,phone,money(-balance)) for name,phone,_,_,balance in reversed(balances) if round(balance,2)<0])
-    fill(dashboard_stock,[(n,u,f'{q:,.4f}'.rstrip('0').rstrip('.')) for n,u,q in rows(
-        'SELECT name,unit,stock FROM products WHERE active=1 OR stock<>0 ORDER BY id')])
-    recent_tree.delete(*recent_tree.get_children())
-    for i,(iid,number,created,name,total,paid) in enumerate(rows('''SELECT i.id,i.number,i.created,
-            COALESCE(c.name,"Walk-in Customer"),i.total,i.paid FROM invoices i
-            LEFT JOIN customers c ON c.id=i.customer_id ORDER BY i.created DESC,i.id DESC LIMIT 20''')):
-        recent_tree.insert('', 'end',iid=str(iid),tags=('alt',) if i%2 else (),
-                           values=(number,created[:10],name,money(total),money(paid),money(total-paid)))
-    if recent_tree.get_children():recent_empty.place_forget()
-    else:recent_empty.place(relx=.5,rely=.55,anchor='center')
-    days=[datetime.now().date()-timedelta(days=i) for i in range(6,-1,-1)]
-    series={d:(n,v) for d,n,v in rows('''SELECT substr(created,1,10),COUNT(*),SUM(total)
-        FROM invoices WHERE created>=? GROUP BY substr(created,1,10)''',(days[0].isoformat(),))}
-    sales_chart.update_days([(d.strftime('%d %b'),series.get(d.isoformat(),(0,0))[1]) for d in days])
-    day=days[-1].isoformat()
-    daily=daily_closing_totals(day)
-    totals=[daily['Bills']]+[money(daily[key]) for key in ('Sales','Total collection','Purchases','Expenses')]
-    for label,value in zip(today_values,totals):label.configure(text=value)
+    daily=daily_closing_totals(datetime.now().date().isoformat())
+    overview.refresh(con,balances,dict(sales=sales,received=received,due=due,extra=advance),daily,fill)
 
 # Detailed daily and customer sales report. Dates use the saved invoice timestamp.
+def field_headers(parent, titles):
+    """Stack captions above fields so labels do not compete for horizontal space."""
+    for col,title in enumerate(titles):
+        ttk.Label(parent,text=title,foreground=MUTED,font=ui.font(14,'bold')).grid(
+            row=0,column=col,sticky='w',padx=5,pady=(0,4))
+
+def statement_summary(parent):
+    label=ttk.Label(parent,font=ui.font(16,'bold'),foreground=INK,justify='left',
+                    wraplength=ui.px(720))
+    label.pack(fill='x',padx=15,pady=6)
+    label.bind('<Configure>',lambda e:label.configure(wraplength=max(1,e.width-2)))
+    return label
+
 report_tab=tabs['Daily & Customer Sales']
-filters=ttk.LabelFrame(report_tab,text='Filter invoices by date and customer',padding=8)
+filters=ttk.LabelFrame(report_tab,text='Filter invoices',padding=10)
 filters.pack(fill='x',padx=8,pady=8)
-ttk.Label(filters,text='From YYYY-MM-DD').grid(row=0,column=0,padx=4)
-from_date=ttk.Entry(filters,width=14);from_date.grid(row=0,column=1,padx=4)
-ttk.Label(filters,text='To YYYY-MM-DD').grid(row=0,column=2,padx=4)
-to_date=ttk.Entry(filters,width=14);to_date.grid(row=0,column=3,padx=4)
-ttk.Label(filters,text='Customer').grid(row=0,column=4,padx=4)
-sales_customer=ttk.Combobox(filters,state='readonly',width=27);sales_customer.grid(row=0,column=5,padx=4)
-report_totals=ttk.Label(report_tab,text='');report_totals.pack(anchor='w',padx=16,pady=5)
+field_headers(filters,('From (YYYY-MM-DD)','To (YYYY-MM-DD)','Customer'))
+filters.columnconfigure(2,weight=1)
+from_date=ttk.Entry(filters,width=12)
+to_date=ttk.Entry(filters,width=12)
+sales_customer=ttk.Combobox(filters,state='readonly',width=18)
+for col,widget in enumerate((from_date,to_date,sales_customer)):
+    widget.grid(row=1,column=col,sticky='ew',padx=5)
+report_totals=statement_summary(report_tab)
 report_book=ttk.Notebook(report_tab);report_book.pack(fill='both',expand=True,padx=8,pady=5)
-daily_page=ttk.Frame(report_book);detail_page=ttk.Frame(report_book);report_book.add(daily_page,text='Day-wise Totals');report_book.add(detail_page,text='Customer / Invoice-wise Details')
-daily_tree=table(daily_page,('Date','Bills','Sales','Received','Balance'))
-detail_tree=table(detail_page,('Invoice ID','Date & Time','Invoice No','Customer','Phone','Total','Paid','Due'))
+daily_page=ttk.Frame(report_book);detail_page=ttk.Frame(report_book)
+report_book.add(daily_page,text='Daily totals')
+report_book.add(detail_page,text='Invoices by customer')
+daily_tree=table(daily_page,('Date','Bills','Sales','Received','Balance'),(148,78,146,146,146))
+detail_tree=table(detail_page,('Invoice ID','Date & Time','Invoice No','Customer','Phone','Total','Paid','Due'),
+                  (48,146,155,130,102,98,98,98))
+detail_tree.configure(displaycolumns=('Date & Time','Invoice No','Customer','Phone','Total','Paid','Due'))
+for tree,columns in ((daily_tree,('Bills','Sales','Received','Balance')),(detail_tree,('Total','Paid','Due'))):
+    tree.configure(height=9)
+    for col in columns:
+        tree.heading(col,anchor='e')
+        tree.column(col,anchor='e')
 def refresh_sales_report():
     customer=sales_customer.get();cid=combo_id(customer)
     where=[];params=[]
@@ -660,13 +576,14 @@ def refresh_sales_report():
     fill(detail_tree,[(a,b.replace('T',' '),n,c,ph,money(t),money(p),money(d)) for a,b,n,c,ph,t,p,d in detail])
     daily=rows('SELECT substr(i.created,1,10),COUNT(*),SUM(i.total),SUM(i.paid),SUM(i.total-i.paid)'+base+' GROUP BY substr(i.created,1,10) ORDER BY substr(i.created,1,10) DESC',tuple(params))
     fill(daily_tree,[(d,n,money(t),money(p),money(b)) for d,n,t,p,b in daily])
-    report_totals.config(text=f'{len(detail)} bills   |   Sales: {money(sum(x[5] for x in detail))}   |   Received: {money(sum(x[6] for x in detail))}   |   Balance: {money(sum(x[7] for x in detail))}')
+    noun='bill' if len(detail)==1 else 'bills'
+    report_totals.config(text=f'{len(detail)} {noun}   |   Sales: {money(sum(x[5] for x in detail))}   |   Received: {money(sum(x[6] for x in detail))}   |   Balance: {money(sum(x[7] for x in detail))}')
 def refresh_sales_customers():
     old=sales_customer.get();opts=['All Customers','Walk-in']+[f'{a} | {b}' for a,b in rows('SELECT id,name FROM customers ORDER BY name')]
     sales_customer['values']=opts;sales_customer.set(old if old in opts else opts[0])
 def report_invoice_id():
     sel=detail_tree.selection()
-    if not sel:messagebox.showinfo('Select invoice','Select an invoice from Customer / Invoice-wise Details');return None
+    if not sel:messagebox.showinfo('Select invoice','Choose an invoice in the Invoices by customer tab.');return None
     return int(detail_tree.item(sel[0])['values'][0])
 def report_open_pdf():
     iid=report_invoice_id()
@@ -676,29 +593,33 @@ def report_open_pdf():
 def report_share():
     iid=report_invoice_id()
     if iid:share_invoice_whatsapp(iid)
-ttk.Button(filters,text='Apply Filter',command=refresh_sales_report).grid(row=1,column=0,padx=8,pady=4)
-ttk.Button(filters,text='Clear',command=lambda:(from_date.delete(0,'end'),to_date.delete(0,'end'),sales_customer.set('All Customers'),refresh_sales_report())).grid(row=1,column=1)
-actions=ttk.Frame(report_tab);actions.pack(fill='x',padx=8,pady=4)
-ttk.Button(actions,text='Open Selected PDF',command=report_open_pdf).pack(side='left',padx=5)
-ttk.Button(actions,text='Share Colour Image via WhatsApp',command=report_share).pack(side='left',padx=5)
+ttk.Button(filters,text='Apply filter',command=refresh_sales_report).grid(row=1,column=3,padx=5)
+ttk.Button(filters,text='Clear',style='Soft.TButton',command=lambda:(from_date.delete(0,'end'),to_date.delete(0,'end'),sales_customer.set('All Customers'),refresh_sales_report())).grid(row=1,column=4,padx=5)
+actions=ttk.Frame(detail_page);actions.pack(fill='x',padx=4,pady=5)
+ttk.Button(actions,text='Open PDF',command=report_open_pdf).pack(side='left',padx=5)
+ttk.Button(actions,text='Share on WhatsApp',style='Soft.TButton',command=report_share).pack(side='left',padx=5)
 # Customer account ledger: payments are customer-level, never tied to a particular invoice.
 # This allows weekly/monthly settlement and preserves individual invoice history.
 ledger_tab=tabs['Customer Ledger']
-ledger_top=ttk.LabelFrame(ledger_tab,text='Regular customer account / weekly and monthly statement',padding=10)
+ledger_top=ttk.LabelFrame(ledger_tab,text='Account statement',padding=10)
 ledger_top.pack(fill='x',padx=10,pady=8)
-ttk.Label(ledger_top,text='Customer').grid(row=0,column=0,padx=4,pady=4)
-ledger_customer=ttk.Combobox(ledger_top,state='readonly',width=32)
-ledger_customer.grid(row=0,column=1,padx=4)
-ttk.Label(ledger_top,text='Period').grid(row=0,column=2,padx=4)
-ledger_period=ttk.Combobox(ledger_top,state='readonly',values=['This Week','This Month','All Time','Custom Dates'],width=16)
-ledger_period.set('This Month');ledger_period.grid(row=0,column=3,padx=4)
-ttk.Label(ledger_top,text='From YYYY-MM-DD').grid(row=1,column=0,padx=4)
-ledger_from=ttk.Entry(ledger_top,width=16);ledger_from.grid(row=1,column=1,sticky='w',padx=4)
-ttk.Label(ledger_top,text='To YYYY-MM-DD').grid(row=1,column=2,padx=4)
-ledger_to=ttk.Entry(ledger_top,width=16);ledger_to.grid(row=1,column=3,sticky='w',padx=4)
-ledger_summary=ttk.Label(ledger_tab,text='Select customer to view account',font=('Segoe UI',11,'bold'))
-ledger_summary.pack(anchor='w',padx=15,pady=8)
-ledger_tree=table(ledger_tab,('Date & Time','Type','Reference','Debit (Sales)','Credit (Payment)','Running Balance'))
+field_headers(ledger_top,('Customer','Period','From (YYYY-MM-DD)','To (YYYY-MM-DD)'))
+ledger_top.columnconfigure(0,weight=1)
+ledger_customer=ttk.Combobox(ledger_top,state='readonly',width=15)
+ledger_period=ttk.Combobox(ledger_top,state='readonly',values=['This Week','This Month','All Time','Custom Dates'],width=13)
+ledger_period.set('This Month')
+ledger_from=ttk.Entry(ledger_top,width=12)
+ledger_to=ttk.Entry(ledger_top,width=12)
+for col,widget in enumerate((ledger_customer,ledger_period,ledger_from,ledger_to)):
+    widget.grid(row=1,column=col,sticky='ew',padx=5)
+ledger_summary=statement_summary(ledger_tab)
+ledger_summary.configure(text='Select a customer to view their account')
+ledger_tree=table(ledger_tab,('Date & Time','Type','Reference','Debit (Sales)','Credit (Payment)','Running Balance'),
+                  (160,130,166,98,105,115))
+ledger_tree.configure(height=6)
+for col,title in [('Debit (Sales)','Sales'),('Credit (Payment)','Payments'),('Running Balance','Balance')]:
+    ledger_tree.heading(col,text=title,anchor='e')
+    ledger_tree.column(col,anchor='e')
 
 def refresh_ledger_customers():
     opts=[f'{i} | {name}' for i,name in rows('SELECT id,name FROM customers ORDER BY name')]
@@ -749,16 +670,19 @@ def refresh_ledger():
         return True
     except (ValueError,TypeError) as ex:messagebox.showerror('Ledger date error',str(ex))
 
-ttk.Button(ledger_top,text='View Statement',command=refresh_ledger).grid(row=0,column=4,padx=8)
-ledger_pay=ttk.LabelFrame(ledger_tab,text='Receive payment against customer account',padding=10)
+ttk.Button(ledger_top,text='View',command=refresh_ledger).grid(row=1,column=4,padx=5)
+ledger_exports=ttk.Frame(ledger_tab)
+ledger_exports.pack(fill='x',padx=8,pady=(0,6))
+ledger_pay=ttk.LabelFrame(ledger_tab,text='Receive an account payment',padding=10)
 ledger_pay.pack(fill='x',padx=10,pady=8)
-ttk.Label(ledger_pay,text='Amount ₹').grid(row=0,column=0,padx=5)
-ledger_amount=ttk.Entry(ledger_pay,width=16);ledger_amount.grid(row=0,column=1,padx=5)
-ttk.Label(ledger_pay,text='Mode').grid(row=0,column=2,padx=5)
-ledger_method=ttk.Combobox(ledger_pay,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=16)
-ledger_method.set('UPI');ledger_method.grid(row=0,column=3,padx=5)
-ttk.Label(ledger_pay,text='Reference (optional)').grid(row=0,column=4,padx=5)
-ledger_reference=ttk.Entry(ledger_pay,width=20);ledger_reference.grid(row=0,column=5,padx=5)
+field_headers(ledger_pay,('Amount (₹)','Method','Reference (optional)'))
+ledger_pay.columnconfigure(2,weight=1)
+ledger_amount=ttk.Entry(ledger_pay,width=14)
+ledger_method=ttk.Combobox(ledger_pay,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=14)
+ledger_method.set('UPI')
+ledger_reference=ttk.Entry(ledger_pay,width=18)
+for col,widget in enumerate((ledger_amount,ledger_method,ledger_reference)):
+    widget.grid(row=1,column=col,sticky='ew',padx=5)
 def save_account_payment():
     try:
         cid=combo_id(ledger_customer.get());amount=currency(ledger_amount.get())
@@ -770,17 +694,24 @@ def save_account_payment():
         ledger_amount.delete(0,'end');ledger_reference.delete(0,'end')
         refresh_ledger();refresh_account_payment_history();refresh_dashboard();messagebox.showinfo('Saved','Payment recorded in customer account')
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Payment error',str(ex))
-ttk.Button(ledger_pay,text='Save Customer Payment',command=save_account_payment).grid(row=0,column=6,padx=10)
+ttk.Button(ledger_pay,text='Save payment',command=save_account_payment).grid(row=1,column=3,padx=5)
 
 # V40: Account payments are separate; invoice-linked advances are reversed
 # with the invoice and restored with it. Standalone customer advances remain.
-account_history_frame=ttk.LabelFrame(ledger_tab,text='Customer Account Payment History — select a payment to delete',padding=8)
+account_history_frame=ttk.LabelFrame(ledger_tab,text='Account payment history',padding=8)
 account_history_frame.pack(fill='x',padx=10,pady=5)
 account_history_tree=ttk.Treeview(account_history_frame,columns=('ID','Date','Amount','Method','Reference'),show='headings',height=5)
-for col,width in [('ID',60),('Date',170),('Amount',130),('Method',120),('Reference',360)]:
-    account_history_tree.heading(col,text=col)
-    account_history_tree.column(col,width=width,anchor='w')
-account_history_tree.pack(fill='x',expand=True)
+for col,width in [('ID',55),('Date',170),('Amount',125),('Method',115),('Reference',270)]:
+    anchor='e' if col=='Amount' else 'w'
+    account_history_tree.heading(col,text=col,anchor=anchor)
+    account_history_tree.column(col,width=width,anchor=anchor)
+account_history_scroll=ttk.Scrollbar(account_history_frame,orient='vertical',command=account_history_tree.yview)
+account_history_tree.configure(yscrollcommand=account_history_scroll.set)
+account_history_frame.columnconfigure(0,weight=1)
+account_history_tree.grid(row=0,column=0,sticky='ew')
+account_history_scroll.grid(row=0,column=1,sticky='ns')
+account_controls=ttk.Frame(account_history_frame)
+account_controls.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(8,0))
 def refresh_account_payment_history():
     account_history_tree.delete(*account_history_tree.get_children())
     cid=combo_id(ledger_customer.get())
@@ -804,7 +735,7 @@ def delete_selected_account_payment():
         con.execute('DELETE FROM customer_payments WHERE id=? AND customer_id=?',(pid,cid))
     refresh_account_payment_history();refresh_ledger();refresh_dashboard()
     messagebox.showinfo('Payment deleted','Selected account payment removed. Customer balance and dashboard refreshed.')
-ttk.Button(account_history_frame,text='DELETE SELECTED ACCOUNT PAYMENT',command=delete_selected_account_payment).pack(anchor='e',pady=5)
+ttk.Button(account_controls,text='Delete selected payment',style='Danger.TButton',command=delete_selected_account_payment).pack(side='right')
 # V40: One-time cleanup of legacy orphan advances left by earlier bill deletions.
 # This never selects normal standalone deposits or advances belonging to live invoices.
 def reconcile_orphan_invoice_advances():
@@ -838,8 +769,8 @@ def reconcile_orphan_invoice_advances():
     except Exception as ex:
         messagebox.showerror('Advance reconciliation failed',str(ex))
 
-ttk.Button(account_history_frame,text='FIX OLD DELETED-BILL ADVANCES (REVIEW + BACKUP)',
-           command=reconcile_orphan_invoice_advances).pack(anchor='e',pady=5)
+ttk.Button(account_controls,text='Review advances from deleted bills',style='Soft.TButton',
+           command=reconcile_orphan_invoice_advances).pack(side='left')
 
 ledger_customer.bind('<<ComboboxSelected>>',lambda event:(refresh_ledger(),refresh_account_payment_history()),add='+')
 
@@ -852,7 +783,7 @@ def export_ledger_csv():
         w=csv.writer(f);w.writerow(['Customer',ledger_customer.get()]);w.writerow(['Summary',ledger_summary.cget('text')]);w.writerow(['Date & Time','Type','Reference','Debit (Sales)','Credit (Payment)','Running Balance'])
         for item in ledger_tree.get_children():w.writerow(ledger_tree.item(item)['values'])
     messagebox.showinfo('Exported','Customer statement saved')
-ttk.Button(ledger_pay,text='Export statement CSV',command=export_ledger_csv).grid(row=1,column=5,columnspan=2,padx=5)
+ttk.Button(ledger_exports,text='Export CSV',style='Soft.TButton',command=export_ledger_csv).pack(side='left',padx=5)
 
 def save_statement_pdf():
     try:
@@ -897,8 +828,8 @@ def share_statement_whatsapp():
     webbrowser.open(f'https://wa.me/{digits}?text={quote(msg)}')
     messagebox.showinfo('WhatsApp','WhatsApp Web opens with the statement summary. Review and click Send yourself. To send a PDF, first export it and attach the file manually.')
 
-ttk.Button(ledger_pay,text='Statement PDF',command=save_statement_pdf).grid(row=1,column=0,columnspan=2,padx=5,pady=7,sticky='w')
-ttk.Button(ledger_pay,text='WhatsApp Statement',command=share_statement_whatsapp).grid(row=1,column=2,columnspan=3,padx=5,pady=7,sticky='w')
+ttk.Button(ledger_exports,text='Statement PDF',style='Soft.TButton',command=save_statement_pdf).pack(side='left',padx=5)
+ttk.Button(ledger_exports,text='Share on WhatsApp',style='Soft.TButton',command=share_statement_whatsapp).pack(side='left',padx=5)
 
 
 # Customers
@@ -1059,11 +990,15 @@ ttk.Button(opening_frame,text='SAVE ALL OPENING BALANCES',command=save_opening_b
 ttk.Label(opening_frame,text='Double-click, type, Enter, then Save All').pack(side='left',padx=5)
 
 # Products
-f=tabs['Products & Stock'];form=ttk.LabelFrame(f,text='Add Product',padding=8);form.pack(fill='x',padx=8,pady=8)
-ttk.Label(form,text='Product name').grid(row=0,column=0,padx=5,pady=4,sticky='w')
-p_name=ttk.Combobox(form,state='readonly',values=[n for n,u in PRODUCT_CATALOG],width=29)
-p_name.grid(row=0,column=1,padx=5,pady=4)
-p_unit=entry(form,'Unit (Nos / Kg)',0,1);p_unit.insert(0,'Nos')
+f=tabs['Products & Stock']
+form=ttk.LabelFrame(f,text='Product details',padding=10)
+form.pack(fill='x',padx=8,pady=8)
+field_headers(form,('Product','Unit','Stock quantity','Cost per unit (₹)'))
+form.columnconfigure(0,weight=3)
+for col in (1,2,3):form.columnconfigure(col,weight=1)
+p_name=ttk.Combobox(form,state='readonly',values=[n for n,u in PRODUCT_CATALOG],width=24)
+p_unit=ttk.Entry(form,width=8)
+p_unit.insert(0,'Nos')
 def catalog_unit(_=None):
     chosen=p_name.get()
     for name,unit in PRODUCT_CATALOG:
@@ -1082,8 +1017,19 @@ def select_catalog_product(_=None):
     product_tree.selection_remove(product_tree.selection())
     refresh_product_action_state()
 p_name.bind('<<ComboboxSelected>>',select_catalog_product)
-p_stock=entry(form,'Opening stock',1);p_cost=entry(form,'Purchase cost / unit',1,1)
-p_rate=entry(form,'Selling rate / unit',2);p_hsn=entry(form,'HSN (optional)',2,1);p_tax=entry(form,'GST % (verify)',3);p_tax.insert(0,'0')
+p_stock=ttk.Entry(form,width=11)
+p_cost=ttk.Entry(form,width=12)
+for col,widget in enumerate((p_name,p_unit,p_stock,p_cost)):
+    widget.grid(row=1,column=col,sticky='ew',padx=5)
+for col,title in enumerate(('Selling rate per unit (₹)','HSN (optional)','GST (%)')):
+    ttk.Label(form,text=title,foreground=MUTED,font=ui.font(14,'bold')).grid(
+        row=2,column=col,sticky='w',padx=5,pady=(8,4))
+p_rate=ttk.Entry(form,width=12)
+p_hsn=ttk.Entry(form,width=10)
+p_tax=ttk.Entry(form,width=8)
+p_tax.insert(0,'0')
+for col,widget in enumerate((p_rate,p_hsn,p_tax)):
+    widget.grid(row=3,column=col,sticky='ew',padx=5)
 # V64: Cost and selling price are independent fields. Make focus explicit and
 # never auto-copy the purchase cost into the selling rate.
 p_cost.configure(takefocus=True)
@@ -1092,12 +1038,13 @@ p_cost.bind('<Return>', lambda event: (p_rate.focus_set(), 'break')[1])
 p_rate.bind('<Return>', lambda event: (p_hsn.focus_set(), 'break')[1])
 
 # Daily price updates: changing a master rate never changes old invoice rates.
-daily_box=ttk.LabelFrame(tabs['Products & Stock'],text='Update Today\'s Product Selling Rate / Unit',padding=8)
+daily_box=ttk.LabelFrame(tabs['Products & Stock'],text='Today’s selling rate',padding=10)
 daily_box.pack(fill='x',padx=8,pady=6)
-daily_product=ttk.Combobox(daily_box,state='readonly',width=33)
-daily_product.grid(row=0,column=0,padx=5)
-ttk.Label(daily_box,text='New rate ₹ / unit').grid(row=0,column=1,padx=5)
-daily_price=ttk.Entry(daily_box,width=14);daily_price.grid(row=0,column=2,padx=5)
+daily_box.columnconfigure(0,weight=1)
+daily_product=ttk.Combobox(daily_box,state='readonly',width=24)
+daily_product.grid(row=0,column=0,padx=5,sticky='ew')
+ttk.Label(daily_box,text='New rate per unit (₹)').grid(row=0,column=1,padx=5)
+daily_price=ttk.Entry(daily_box,width=12);daily_price.grid(row=0,column=2,padx=5)
 def update_daily_rate():
     try:
         pid=combo_id(daily_product.get());rate=num(daily_price.get())
@@ -1107,11 +1054,16 @@ def update_daily_rate():
             con.execute('INSERT INTO daily_rates(product_id,changed,rate) VALUES(?,?,?)',(pid,datetime.now().isoformat(timespec='seconds'),rate))
         refresh_all();messagebox.showinfo('Rate updated','New rate saved. Previous invoices remain unchanged.')
     except ValueError as ex:messagebox.showerror('Rate error',str(ex))
-ttk.Button(daily_box,text='Save Today\'s Rate',command=update_daily_rate).grid(row=0,column=3,padx=8)
+ttk.Button(daily_box,text='Save rate',command=update_daily_rate).grid(row=0,column=3,padx=5)
 
 
-ttk.Label(f,text='PRODUCT LIST — Select a row to Edit, Adjust Stock, Delete or Deactivate',font=('Segoe UI',11,'bold')).pack(fill='x',padx=14,pady=(8,0))
-product_tree=table(f,('S.No','Product','Unit','Stock','Cost','Selling rate','HSN','GST %','Status'))
+ttk.Label(f,text='Double-click stock, cost or selling rate to edit.',font=ui.font(15,'bold')).pack(fill='x',padx=14,pady=(8,0))
+product_tree=table(f,('S.No','Product','Unit','Stock','Cost','Selling rate','HSN','GST %','Status'),
+                   (48,202,56,97,81,105,66,62,80))
+product_tree.configure(height=8)
+for col in ('Stock','Cost','Selling rate','GST %'):
+    product_tree.heading(col,anchor='e')
+    product_tree.column(col,anchor='e')
 product_display_id_map={}
 def refresh_products():
     # Show parent and four variants in business order; database IDs are unchanged.
@@ -1146,14 +1098,14 @@ def add_product():
         for e in (p_stock,p_cost,p_rate,p_hsn):e.delete(0,'end')
         refresh_all()
     except (ValueError,sqlite3.IntegrityError) as ex:messagebox.showerror('Product error',str(ex))
-product_save_button=ttk.Button(form,text='Save New Product',command=add_product)
-product_save_button.grid(row=4,column=0,columnspan=4,pady=7)
+product_save_button=ttk.Button(form,text='Save product',command=add_product)
+product_save_button.grid(row=3,column=3,sticky='ew',padx=5)
 def refresh_product_action_state():
     selected_id=selected_stock_product_id()
     if selected_id is not None:
-        product_save_button.configure(text='Update Selected Product',command=update_product)
+        product_save_button.configure(text='Update product',command=update_product)
     else:
-        product_save_button.configure(text='Save New Product',command=add_product)
+        product_save_button.configure(text='Save product',command=add_product)
 
 # Product master editing and auditable stock corrections.
 def selected_stock_product_id():
@@ -1261,19 +1213,25 @@ def delete_product():
 
 product_tree.bind('<<TreeviewSelect>>',load_product_for_edit)
 product_actions=ttk.Frame(form)
-product_actions.grid(row=5,column=0,columnspan=8,sticky='w',pady=5)
-ttk.Button(product_actions,text='Update Selected Product',command=update_product).pack(side='left',padx=5)
-ttk.Button(product_actions,text='Delete Unused Product',command=delete_product).pack(side='left',padx=5)
-ttk.Button(product_actions,text='Activate / Deactivate',command=toggle_product_active).pack(side='left',padx=5)
-ttk.Label(product_actions,text='Stock adjustment reason:').pack(side='left',padx=(15,3))
-stock_reason=ttk.Entry(product_actions,width=27);stock_reason.pack(side='left',padx=3)
-ttk.Button(product_actions,text='Adjust Stock to Entered Qty',command=adjust_stock).pack(side='left',padx=5)
-stock_history_frame=ttk.LabelFrame(f,text='Stock Adjustment History (Latest 100)',padding=6)
+product_actions.grid(row=4,column=0,columnspan=4,sticky='ew',padx=5,pady=(10,0))
+ttk.Label(product_actions,text='Adjustment reason').pack(side='left')
+stock_reason=ttk.Entry(product_actions,width=10)
+stock_reason.pack(side='left',expand=True,fill='x',padx=7)
+ttk.Button(product_actions,text='Set stock',style='Soft.TButton',command=adjust_stock).pack(side='left')
+ttk.Button(product_actions,text='Activate / deactivate',style='Soft.TButton',command=toggle_product_active).pack(side='left',padx=7)
+ttk.Button(product_actions,text='Delete unused',style='Danger.TButton',command=delete_product).pack(side='left')
+stock_history_frame=ttk.LabelFrame(f,text='Stock adjustments · latest 100',padding=8)
 stock_history_frame.pack(side='bottom',fill='x',padx=8,pady=5)
 stock_history_tree=ttk.Treeview(stock_history_frame,columns=('Date','Product','Old','New','Change','Reason'),show='headings',height=3)
-for col,width in [('Date',160),('Product',170),('Old',80),('New',80),('Change',90),('Reason',300)]:
-    stock_history_tree.heading(col,text=col);stock_history_tree.column(col,width=width)
-stock_history_tree.pack(fill='x')
+for col,width in [('Date',161),('Product',145),('Old',80),('New',80),('Change',85),('Reason',205)]:
+    anchor='e' if col in ('Old','New','Change') else 'w'
+    stock_history_tree.heading(col,text=col,anchor=anchor)
+    stock_history_tree.column(col,width=width,anchor=anchor)
+stock_history_scroll=ttk.Scrollbar(stock_history_frame,orient='vertical',command=stock_history_tree.yview)
+stock_history_tree.configure(yscrollcommand=stock_history_scroll.set)
+stock_history_frame.columnconfigure(0,weight=1)
+stock_history_tree.grid(row=0,column=0,sticky='ew')
+stock_history_scroll.grid(row=0,column=1,sticky='ns')
 def refresh_stock_history():
     fill(stock_history_tree,rows('SELECT a.created,p.name,ROUND(a.old_stock,4),ROUND(a.new_stock,4),ROUND(a.difference,4),a.reason FROM stock_adjustments a JOIN products p ON p.id=a.product_id ORDER BY a.id DESC LIMIT 100'))
 
@@ -1296,8 +1254,8 @@ def clear_stock_adjustment_history():
         messagebox.showerror('Clear history failed',str(exc))
 
 stock_history_controls=ttk.Frame(stock_history_frame)
-stock_history_controls.pack(fill='x',pady=(6,0))
-ttk.Button(stock_history_controls,text='CLEAR STOCK ADJUSTMENT HISTORY',command=clear_stock_adjustment_history).pack(side='right')
+stock_history_controls.grid(row=1,column=0,columnspan=2,sticky='ew',pady=(8,0))
+ttk.Button(stock_history_controls,text='Clear adjustment history',style='Danger.TButton',command=clear_stock_adjustment_history).pack(side='right')
 
 
 # V54: Audited bulk reset; old invoices, purchases, payments and balances are untouched.
@@ -1382,11 +1340,11 @@ def reset_all_stock_and_price():
 
 reset_all_frame=ttk.Frame(f)
 reset_all_frame.pack(side='bottom',fill='x',padx=12,pady=(3,8))
-ttk.Button(reset_all_frame,text='RESET ALL STOCK & PRICE',
+ttk.Button(reset_all_frame,text='Reset all stock and prices',style='Danger.TButton',
     command=reset_all_stock_and_price).pack(side='left',padx=5)
 ttk.Label(reset_all_frame,
-    text='Sets all current stock, cost and selling rate to 0. Requires backup and typed confirmation.',
-    foreground='#8B4513').pack(side='left',padx=10)
+    text='Sets all stock, costs and selling rates to zero. Requires a backup and typed confirmation.',
+    foreground='#853B1A',wraplength=ui.px(460)).pack(side='left',padx=10)
 
 # Purchases
 f=tabs['Purchases'];form=ttk.LabelFrame(f,text='Record Supplier Purchase / Stock Inward',padding=10);form.pack(fill='x',padx=8,pady=8)
@@ -1857,8 +1815,8 @@ v66_refresh_management()
 
 # V26 dedicated packing-bag stock, purchases, supplier settlement and sales.
 bag_tab=tabs['Packing Bags']
-ttk.Label(bag_tab,text='Packing Bags | Stock, Purchase & Accounts',font=('Segoe UI',17,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=12)
-bag_summary=ttk.Label(bag_tab,text='',font=('Segoe UI',11,'bold'))
+ttk.Label(bag_tab,text='Packing Bags | Stock, Purchase & Accounts',font=ui.font(22,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=12)
+bag_summary=ttk.Label(bag_tab,text='',font=ui.font(15,'bold'))
 bag_summary.pack(anchor='w',padx=12,pady=5)
 bag_form=ttk.LabelFrame(bag_tab,text='Buy Packing Bags / Stock Inward',padding=10)
 bag_form.pack(fill='x',padx=10,pady=7)
@@ -2077,19 +2035,21 @@ bag_supplier_tree.bind('<<TreeviewSelect>>',choose_bag_supplier)
 ttk.Button(bag_tab,text='Refresh Bag Stock & Accounts',command=refresh_bag_management).pack(anchor='w',padx=12,pady=7)
 
 # Customer x product sales matrix, based on saved invoice line items.
-customer_product_box=ttk.LabelFrame(tabs['Daily & Customer Sales'],text='Customer-wise Product Sales (All 11 Products)',padding=8)
+customer_product_box=ttk.LabelFrame(tabs['Daily & Customer Sales'],text='Product sales by customer',padding=10)
 customer_product_box.pack(side='bottom',fill='x',padx=8,pady=6)
 cp_filters=ttk.Frame(customer_product_box);cp_filters.pack(fill='x')
-ttk.Label(cp_filters,text='Customer').pack(side='left')
-cp_customer=ttk.Combobox(cp_filters,state='readonly',width=32);cp_customer.pack(side='left',padx=6)
-ttk.Label(cp_filters,text='From YYYY-MM-DD').pack(side='left')
-cp_from=ttk.Entry(cp_filters,width=12);cp_from.pack(side='left',padx=5)
-ttk.Label(cp_filters,text='To YYYY-MM-DD').pack(side='left')
-cp_to=ttk.Entry(cp_filters,width=12);cp_to.pack(side='left',padx=5)
-cp_tree=ttk.Treeview(customer_product_box,columns=('Product','Unit','Quantity','Sales Amount'),show='headings',height=6)
-for c in ('Product','Unit','Quantity','Sales Amount'):
-    cp_tree.heading(c,text=c);cp_tree.column(c,width=170)
-cp_tree.pack(fill='x',pady=4)
+field_headers(cp_filters,('Customer','From (YYYY-MM-DD)','To (YYYY-MM-DD)'))
+cp_filters.columnconfigure(0,weight=1)
+cp_customer=ttk.Combobox(cp_filters,state='readonly',width=20)
+cp_from=ttk.Entry(cp_filters,width=12)
+cp_to=ttk.Entry(cp_filters,width=12)
+for col,widget in enumerate((cp_customer,cp_from,cp_to)):
+    widget.grid(row=1,column=col,padx=5,sticky='ew')
+cp_tree=table(customer_product_box,('Product','Unit','Quantity','Sales Amount'),(265,100,155,175))
+cp_tree.configure(height=6)
+for col in ('Quantity','Sales Amount'):
+    cp_tree.heading(col,anchor='e')
+    cp_tree.column(col,anchor='e')
 def refresh_customer_product_report():
     cp_tree.delete(*cp_tree.get_children())
     cid=combo_id(cp_customer.get())
@@ -2105,12 +2065,12 @@ def refresh_customer_product_report():
     GROUP BY COALESCE(p.name,ii.description),COALESCE(p.unit,'-') ORDER BY 1""",
     (cid,cp_from.get().strip(),cp_from.get().strip(),cp_to.get().strip(),cp_to.get().strip()))
     for name,unit,qty,amount in data:cp_tree.insert('', 'end',values=(name,unit,qty,money(amount)))
-ttk.Button(cp_filters,text='View Customer Product Sales',command=refresh_customer_product_report).pack(side='left',padx=7)
+ttk.Button(cp_filters,text='Show sales',command=refresh_customer_product_report).grid(row=1,column=3,padx=5)
 
 # V43 daily opening / stock-in / stock-out / closing, per product.
 stock_day_tab=tabs['Daily Stock Register']
 ttk.Label(stock_day_tab,text='DAILY STOCK REGISTER | PRODUCT-WISE IN / OUT / BALANCE',
-          font=('Segoe UI',16,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=10)
+          font=ui.font(21,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=10)
 ttk.Label(stock_day_tab,text='Today closing automatically becomes tomorrow opening. Purchases add; saved sales deduct.').pack(anchor='w',padx=12)
 stock_day_controls=ttk.Frame(stock_day_tab);stock_day_controls.pack(fill='x',padx=12,pady=10)
 ttk.Label(stock_day_controls,text='Date (YYYY-MM-DD)').pack(side='left',padx=4)
@@ -2185,46 +2145,59 @@ ttk.Button(stock_day_controls,text='EXPORT CSV',command=export_daily_stock_csv).
 
 # Billing
 f=tabs['New Bill']
-top=panel(f,padx=12,pady=9)
-top.pack(fill='x',padx=10,pady=6)
-def bill_label(text,row,col):
-    label=tk.Label(top,text=text,bg=WHITE,fg=MUTED,font=(FONT,9,'bold'))
-    label.grid(row=row,column=col,sticky='w',padx=4,pady=4)
-    return label
+def caption(parent,text,size=14,color=MUTED,bold=True,**kw):
+    return tk.Label(parent,text=text,bg=WHITE,fg=color,font=ui.font(size,'bold' if bold else 'normal'),
+                    padx=0,pady=0,bd=0,anchor='w',**kw)
 
-def bill_field(widget,row,col,span=1):
-    widget.grid(row=row,column=col,columnspan=span,sticky='ew',padx=5,pady=4)
+bill_datetime=tk.StringVar()
+customer_search=tk.StringVar()
+available_stock=tk.StringVar()
+bill_customer_panel=Panel(f,ui,padx=16,pady=11)
+customer_fields=bill_customer_panel.body
+customer_fields.columnconfigure(0,weight=4)
+customer_fields.columnconfigure(1,weight=3)
+caption(customer_fields,'Customer').grid(row=0,column=0,sticky='w',pady=(0,5))
+caption(customer_fields,'Find by name or phone').grid(row=0,column=1,sticky='w',padx=14,pady=(0,5))
+bill_customer=ttk.Combobox(customer_fields,state='readonly',width=13)
+bill_customer.grid(row=1,column=0,sticky='ew')
+bill_search=ttk.Entry(customer_fields,textvariable=customer_search,width=10)
+bill_search.grid(row=1,column=1,sticky='ew',padx=14)
+Action(customer_fields,ui,'Account payment',lambda:quick_customer_payment(),kind='soft',
+       glyph='Customer Ledger',size=14).grid(row=1,column=2,sticky='ew')
+
+bill_entry=Panel(f,ui,padx=14,pady=12)
+top=bill_entry.body
+top.columnconfigure(0,weight=6)
+top.columnconfigure(1,weight=1)
+top.columnconfigure(2,weight=2)
+def bill_field(widget,row,col):
+    widget.grid(row=row,column=col,sticky='ew',padx=4,pady=4)
     return widget
 
-for col,weight in ((1,4),(3,1),(5,1)):top.columnconfigure(col,weight=weight)
-bill_label('Customer',0,0)
-bill_customer=bill_field(ttk.Combobox(top,state='readonly',width=22),0,1)
-customer_search=tk.StringVar()
-bill_label('Find',0,2)
-bill_search=bill_field(ttk.Entry(top,textvariable=customer_search,width=18),0,3,2)
-bill_field(ttk.Button(top,text='Account payment',style='Soft.TButton',command=lambda:quick_customer_payment()),0,5,2)
-bill_label('Product',1,0)
-bill_product=bill_field(ttk.Combobox(top,state='readonly',width=22),1,1)
-bill_label('Qty',1,2)
-bill_qty=bill_field(ttk.Entry(top,width=8),1,3)
-bill_rate_label=bill_label('Rate / unit',1,4)
-bill_rate=bill_field(ttk.Entry(top,width=9),1,5)
-bill_field(ttk.Button(top,text='+   Add item',command=lambda:add_to_cart()),1,6)
-bill_label('Stock',2,0)
-available_stock=tk.StringVar()
-bill_field(tk.Label(top,textvariable=available_stock,bg=WHITE,fg=GREEN,font=(FONT,9),anchor='w'),2,1)
-bill_label('Bags',2,2)
-bag_qty=bill_field(ttk.Entry(top,width=8),2,3);bag_qty.insert(0,'0')
-bill_label('Rate / bag',2,4)
-bag_rate=bill_field(ttk.Entry(top,width=9),2,5);bag_rate.insert(0,'0')
-bill_field(ttk.Button(top,text='+   Add bags',style='Soft.TButton',command=lambda:add_bags()),2,6)
-bill_datetime=tk.StringVar()
-bill_info=ttk.Frame(f)
-bill_info.pack(fill='x',padx=12,pady=(4,0))
-ttk.Label(bill_info,textvariable=bill_datetime,font=(FONT,9,'bold'),foreground=GREEN).pack(side='left')
-ttk.Label(bill_info,text='Double-click a quantity or rate to edit',foreground=MUTED,font=(FONT,9)).pack(side='left',padx=10)
-ttk.Button(bill_info,text='Clear bill',style='Danger.TButton',command=lambda:clear_cart()).pack(side='right')
-ttk.Button(bill_info,text='Remove item',style='Soft.TButton',command=lambda:remove_cart()).pack(side='right',padx=5)
+bill_field(caption(top,'Product'),0,0)
+bill_field(caption(top,'Qty'),0,1)
+bill_rate_label=bill_field(caption(top,'Rate / unit'),0,2)
+bill_product=bill_field(ttk.Combobox(top,state='readonly',width=12),1,0)
+bill_qty=bill_field(ttk.Entry(top,width=6),1,1)
+bill_rate=bill_field(ttk.Entry(top,width=8),1,2)
+bill_field(Action(top,ui,'Add item',lambda:add_to_cart(),glyph='plus',size=14,pad=10),1,3)
+stock_label=bill_field(caption(top,'',14,GREEN,False,textvariable=available_stock),2,0)
+bill_field(caption(top,'Bags'),2,1)
+bill_field(caption(top,'Rate / bag'),2,2)
+bill_field(caption(top,'Packing bags',15,INK),3,0)
+bag_qty=bill_field(ttk.Entry(top,width=6),3,1)
+bag_qty.insert(0,'0')
+bag_rate=bill_field(ttk.Entry(top,width=8),3,2)
+bag_rate.insert(0,'0')
+bill_field(Action(top,ui,'Add bags',lambda:add_bags(),glyph='plus',kind='soft',size=14,pad=10),3,3)
+
+bill_items=Panel(f,ui,padx=16,pady=12)
+bill_info=tk.Frame(bill_items.body,bg=WHITE)
+bill_info.pack(fill='x',pady=(0,8))
+item_count=caption(bill_info,'Items',18,INK)
+item_count.pack(side='left')
+Action(bill_info,ui,'Clear bill',lambda:clear_cart(),kind='danger',size=14,height=34,pad=10).pack(side='right')
+Action(bill_info,ui,'Remove item',lambda:remove_cart(),kind='soft',size=14,height=34,pad=10).pack(side='right',padx=7)
 cart=[]
 def stock_preview():
     pid=combo_id(bill_product.get())
@@ -2253,55 +2226,194 @@ bill_product.bind('<<ComboboxSelected>>',selected_product)
 bill_qty.bind('<Return>',lambda e:(bill_rate.focus_set(),bill_rate.select_range(0,'end')))
 bill_rate.bind('<Return>',lambda e:add_to_cart())
 bag_rate.bind('<Return>',lambda e:add_bags())
-cart_tree=table(f,('Product','Qty','Rate','GST %','Line total'),(244,110,102,78,130))
-cart_tree.configure(selectmode='extended',height=5)
-for col in ('Qty','Rate','GST %','Line total'):
-    cart_tree.column(col,anchor='e')
-    cart_tree.heading(col,anchor='e')
-checkout=panel(f,padx=12,pady=10)
-checkout.pack(fill='x',padx=10,pady=(0,7))
-total_lbl=tk.Label(checkout,text='Total   ₹0.00',font=(FONT,16,'bold'),bg=WHITE,fg=GREEN)
-total_lbl.grid(row=0,column=0,sticky='w',padx=(0,8))
-checkout.columnconfigure(0,weight=1)
-bill_method=ttk.Combobox(checkout,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=13)
+cart_wrap=tk.Frame(bill_items.body,bg=WHITE)
+cart_wrap.pack(fill='both',expand=True)
+cart_cols=('Product','Qty','Rate','GST %','Line total')
+cart_tree=ttk.Treeview(cart_wrap,columns=cart_cols,show='headings',selectmode='extended',height=4)
+for col in cart_cols:
+    align='w' if col=='Product' else 'e'
+    cart_tree.column(col,width=40,anchor=align,stretch=False)
+    cart_tree.heading(col,text=col,anchor=align)
+cart_scroll=ttk.Scrollbar(cart_wrap,orient='vertical',command=cart_tree.yview)
+cart_scroll.pack(side='right',fill='y')
+cart_horizontal=ttk.Scrollbar(cart_wrap,orient='horizontal',command=cart_tree.xview)
+cart_tree.configure(xscrollcommand=cart_horizontal.set)
+cart_tree.configure(yscrollcommand=cart_scroll.set)
+cart_tree.pack(side='left',fill='both',expand=True)
+def fit_cart(event=None):
+    width=cart_tree.winfo_width()
+    if width<10:return
+    # Keep the actual quantity, rate and line total readable on narrow screens.
+    sizes=[ui.px(120)]
+    items=cart_tree.get_children()
+    for col,n in zip(cart_cols[1:],(.12,.18,.13,.22)):
+        cells=[ui.font(15).measure(cart_tree.set(item,col))+ui.px(11) for item in items]
+        sizes.append(max(int(width*n),ui.font(14,'bold').measure(col)+ui.px(16),*cells))
+    if sum(sizes)>width:
+        cart_horizontal.pack(side='bottom',fill='x',before=cart_tree)
+    else:
+        cart_horizontal.pack_forget()
+        sizes[0]+=width-sum(sizes)
+    for col,size in zip(cart_cols,sizes):
+        cart_tree.column(col,width=size)
+cart_tree.bind('<Configure>',fit_cart)
+caption(bill_items.body,'Double-click a quantity or rate to edit',14,MUTED,False).pack(anchor='w',pady=(8,0))
+
+billing_side=Panel(f,ui,padx=17,pady=15)
+checkout=billing_side.body
+summary_head=caption(checkout,'Bill total',17,INK)
+total_lbl=caption(checkout,'₹0.00',32,BLUE)
+payment_box=tk.Frame(checkout,bg=WHITE)
+payment_box.columnconfigure(0,weight=1)
+payment_box.columnconfigure(1,weight=1)
+caption(payment_box,'Method').grid(row=0,column=0,sticky='w',pady=(0,5))
+caption(payment_box,'Paid now (₹)').grid(row=0,column=1,sticky='w',padx=(7,0),pady=(0,5))
+bill_method=ttk.Combobox(payment_box,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=10)
 bill_method.set('Cash')
-bill_method.grid(row=0,column=1,padx=4)
-tk.Label(checkout,text='Paid now ₹',bg=WHITE,fg=INK,font=(FONT,10)).grid(row=0,column=2,padx=5)
+bill_method.grid(row=1,column=0,sticky='ew')
 paid_text=tk.StringVar(value='0')
-bill_paid=ttk.Entry(checkout,width=12,textvariable=paid_text)
-bill_paid.grid(row=0,column=3,padx=5)
+bill_paid=ttk.Entry(payment_box,width=9,textvariable=paid_text)
+bill_paid.grid(row=1,column=1,padx=(7,0),sticky='ew')
 def cart_total():return round(sum(x['total'] for x in cart),2)
 def settle_bill():
     _,credit=customer_account_position(combo_id(bill_customer.get()))
     paid_text.set(f'{max(0,cart_total()-credit):.2f}')
     if bill_method.get()=='Credit':bill_method.set('Cash')
-ttk.Button(checkout,text='Pay this bill',command=settle_bill,style='Soft.TButton').grid(row=0,column=4,padx=(4,0))
+pay_action=Action(checkout,ui,'Pay this bill',settle_bill,kind='soft',height=37)
 account_preview=tk.StringVar()
-tk.Label(checkout,textvariable=account_preview,bg=WHITE,fg=GREEN,font=(FONT,10,'bold'),anchor='w',
-         justify='left',wraplength=720).grid(row=1,column=0,columnspan=5,sticky='ew',pady=(9,0))
-bottom=ttk.Frame(f)
-bottom.pack(fill='x',padx=10,pady=(2,9))
+balances_box=tk.Frame(checkout,bg=WHITE)
+balances_box.columnconfigure(1,weight=1)
+balance_rows=[]
+for i,heading in enumerate(('Previous due','Previous advance','Due after payment')):
+    title=caption(balances_box,heading,15,INK if i==2 else MUTED,i==2)
+    title.grid(row=i*2,column=0,sticky='w',pady=6)
+    value=caption(balances_box,'₹0.00',16,INK)
+    value.grid(row=i*2,column=1,sticky='e',padx=(5,0),pady=6)
+    balance_rows.append((title,value))
+    if i!=2:tk.Frame(balances_box,bg=EDGE,height=1).grid(row=i*2+1,columnspan=2,sticky='ew')
+
+bottom=tk.Frame(checkout,bg=WHITE)
+save_pdf_btn=Action(bottom,ui,'Save + open PDF',lambda:create_invoice(),glyph='save',height=44)
+save_print_btn=Action(bottom,ui,'Save + print',lambda:save_and_print(),kind='line',glyph='print',height=42)
+draft_actions=tk.Frame(checkout,bg=WHITE)
+Action(draft_actions,ui,'Save draft',lambda:save_bill_draft(),kind='link',pad=6,height=34,size=14).pack(side='left',expand=True)
+Action(draft_actions,ui,'Resume draft',lambda:resume_bill_draft(),kind='link',pad=6,height=34,size=14).pack(side='right',expand=True)
+last_actions=tk.Frame(f,bg=BG)
+last_bill_text=tk.StringVar(value='Last saved bill')
+tk.Label(last_actions,textvariable=last_bill_text,fg=MUTED,bg=BG,font=ui.font(14,'bold')).pack(side='left')
+Action(last_actions,ui,'Print last bill',lambda:print_last_saved_bill(),kind='line',background=BG,
+       size=14,glyph='print').pack(side='right')
+Action(last_actions,ui,'WhatsApp last bill',lambda:share_last_bill_quick(),kind='line',
+       background=BG,size=14).pack(side='right',padx=8)
+bill_layout_key=None
+
+def size_checkout(event=None):
+    width=checkout.winfo_width()
+    if width<20:return
+    total_lbl.configure(font=ui.fit(total_lbl.cget('text'),width,32,17))
+    for heading,value in balance_rows:
+        limit=balances_box.winfo_width()-heading.winfo_reqwidth()-6
+        value.configure(font=ui.fit(value.cget('text'),limit,16,13))
+
+def layout_bill(event=None):
+    global bill_layout_key
+    px=ui.px
+    width=tabs['New Bill'].winfo_width()
+    wide=width>=px(905)
+    short=root.winfo_height()<px(705)
+    key=wide,short,ui.scale
+    if key==bill_layout_key:return
+    bill_layout_key=key
+    page=tabs['New Bill']
+    page.columnconfigure(0,weight=1)
+    page.columnconfigure(1,minsize=px(334) if wide else 0,weight=0)
+    margin=px(12)
+    gap=px(6)
+    def place(w,row,col=0,span=1):
+        w.grid(row=row,column=col,columnspan=span,sticky='nsew',padx=(margin,gap) if wide and span==1 else margin,pady=gap)
+    place(bill_customer_panel,0,span=2)
+    place(bill_entry,1)
+    place(bill_items,2)
+    place(last_actions,4,span=2)
+    billing_side.grid(row=1 if wide else 3,column=1 if wide else 0,rowspan=2 if wide else 1,
+                      sticky='nsew',padx=(gap if wide else margin,margin),pady=gap)
+    for w in checkout.grid_slaves():w.grid_forget()
+    for i in range(3):
+        checkout.columnconfigure(i,weight=0)
+    for i in range(7):checkout.rowconfigure(i,weight=0)
+    checkout.columnconfigure(0,weight=1)
+    save_pdf_btn.pack_forget()
+    save_print_btn.pack_forget()
+    if short and wide:
+        save_pdf_btn.set(text='Save + PDF',size=14,pad=6,h=42)
+        save_print_btn.set(size=14,pad=6)
+        save_pdf_btn.pack(side='left',fill='x',expand=True,padx=(0,px(4)))
+        save_print_btn.pack(side='left',fill='x',expand=True,padx=(px(4),0))
+    else:
+        save_pdf_btn.set(text='Save + open PDF',size=15,pad=14,h=44)
+        save_print_btn.set(size=15,pad=14)
+        save_pdf_btn.pack(fill='x')
+        save_print_btn.pack(fill='x',pady=(px(8),0))
+    if wide:
+        checkout.rowconfigure(3,weight=1)
+        summary_head.grid(row=0,sticky='w')
+        total_lbl.grid(row=1,sticky='w',pady=(0,px(10)))
+        payment_box.grid(row=2,sticky='ew')
+        pay_action.grid(row=3,sticky='ew',pady=px(8))
+        balances_box.grid(row=4,sticky='ew',pady=(0,px(8)))
+        bottom.grid(row=5,sticky='ew')
+        draft_actions.grid(row=6,sticky='ew',pady=(px(6),0))
+    else:
+        checkout.columnconfigure(1,weight=1)
+        summary_head.grid(row=0,column=0,sticky='w')
+        total_lbl.grid(row=1,column=0,sticky='w')
+        payment_box.grid(row=0,column=1,rowspan=2,sticky='ew',padx=(px(12),0))
+        pay_action.grid(row=2,column=1,sticky='ew',padx=(px(12),0))
+        balances_box.grid(row=2,column=0,rowspan=2,sticky='ew')
+        bottom.grid(row=3,column=1,rowspan=2,sticky='ew',padx=(px(12),0),pady=(px(6),0))
+        draft_actions.grid(row=4,column=0,sticky='ew')
+    cart_tree.configure(height=3 if short else 4)
+    checkout.after_idle(size_checkout)
+    fit_cart()
+tabs['New Bill'].bind('<Configure>',layout_bill,add='+')
+root.bind('<Configure>',lambda e:layout_bill() if e.widget is root else None,add='+')
+checkout.bind('<Configure>',size_checkout)
+balances_box.bind('<Configure>',size_checkout)
+ui.listen(layout_bill)
+
 def refresh_account_preview(*_):
     cid=combo_id(bill_customer.get())
     due,credit=customer_account_position(cid)
     current=cart_total()
+    balance_rows[0][1].configure(text=money(due))
+    balance_rows[1][1].configure(text=money(credit))
+    title,value=balance_rows[2]
     try:
         paid=currency(paid_text.get() or '0')
     except ValueError:
+        title.configure(text='Payment')
+        value.configure(text='Check amount',fg='#AC3423')
         account_preview.set('Check the payment amount. Use up to two decimal places.')
         return
     balance=round(due+current-credit-paid,2)
     status=f'Due after payment  {money(balance)}' if balance>=0 else f'Advance after payment  {money(-balance)}'
     if cid:
         account_preview.set(f'Previous due  {money(due)}     •     Previous advance  {money(credit)}     •     {status}')
+        title.configure(text='Due after payment' if balance>=0 else 'Advance balance')
     else:
         account_preview.set('Walk-in customer     •     '+('Full payment required' if balance else 'Paid in full'))
+        title.configure(text='Balance due' if balance>=0 else 'Excess payment')
+    value.configure(text=money(abs(balance)),fg='#A34B08' if balance>0 or (balance<0 and not cid) else GREEN)
+    size_checkout()
+
 paid_text.trace_add('write',refresh_account_preview)
 bill_customer.bind('<<ComboboxSelected>>',refresh_account_preview)
-
 def render_cart():
-    fill(cart_tree,[(x['name'],x['qty'],money(x['rate']),x['tax'],money(x['total'])) for x in cart])
-    total_lbl.config(text='Total   '+money(cart_total()))
+    fill(cart_tree,[(x['name'],str(x['qty']).removesuffix('.0'),money(x['rate']),
+                     str(x['tax']).removesuffix('.0'),money(x['total'])) for x in cart])
+    fit_cart()
+    item_count.configure(text=f'Items  ({len(cart)})')
+    total_lbl.config(text=money(cart_total()))
     refresh_account_preview()
     stock_preview()
 def add_to_cart():
@@ -2488,18 +2600,34 @@ def create_invoice(open_output=True):
     return iid
 # History and payment
 f=tabs['Payments & History'];bar=ttk.LabelFrame(f,text='Receive an invoice payment',padding=10);bar.pack(fill='x',padx=8,pady=8)
-ttk.Label(bar,text='Invoice').grid(row=0,column=0,padx=4);payment_invoice=ttk.Combobox(bar,state='readonly',width=47);payment_invoice.grid(row=0,column=1,padx=4)
-payment_amount=entry(bar,'Amount ₹',0,1);ttk.Label(bar,text='Method').grid(row=0,column=4);payment_method=ttk.Combobox(bar,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=16);payment_method.set('UPI');payment_method.grid(row=0,column=5)
+field_headers(bar,('Unpaid invoice','Amount (₹)','Method'))
+bar.columnconfigure(0,weight=1)
+payment_invoice=ttk.Combobox(bar,state='readonly',width=28)
+payment_amount=ttk.Entry(bar,width=11)
+payment_method=ttk.Combobox(bar,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=13)
+payment_method.set('UPI')
+for col,widget in enumerate((payment_invoice,payment_amount,payment_method)):
+    widget.grid(row=1,column=col,padx=5,sticky='ew')
 # Search and invoice recovery controls are positioned above the table so they remain visible.
 history_actions=ttk.Frame(f);history_actions.pack(fill='x',padx=9,pady=5)
-ttk.Label(history_actions,text='Find bill, customer or date').pack(side='left',padx=5)
+ttk.Label(history_actions,text='Find bill, customer or date',font=ui.font(15,'bold')).pack(side='left',padx=5)
 history_search=tk.StringVar()
-history_search_entry=ttk.Entry(history_actions,textvariable=history_search,width=29)
-history_search_entry.pack(side='left',padx=5)
-ttk.Label(f,text='Invoice balances exclude separate account credits. Check the Customer Ledger for the net amount due.',foreground=GREEN).pack(anchor='w',padx=13)
-history_tree=table(f,('ID','Invoice','Date','Customer','Total','Received','Bill balance','Method'),(48,175,139,158,100,95,110,95))
-history_tree.configure(selectmode='extended')
-ttk.Label(f,text='Double-click to view. Use Ctrl or Shift to select multiple bills for the 30-day recycle bin.',foreground=GREEN).pack(anchor='w',padx=13)
+history_search_entry=ttk.Entry(history_actions,textvariable=history_search,width=16)
+history_search_entry.pack(side='left',fill='x',expand=True,padx=5)
+ttk.Button(history_actions,text='Clear',style='Soft.TButton',command=lambda:history_search.set('')).pack(side='left',padx=4)
+ttk.Label(f,text='See Customer Ledger for balances after account credits.',
+          foreground=MUTED,wraplength=ui.px(720)).pack(anchor='w',padx=13,pady=4)
+history_tools=ttk.Frame(f)
+history_tools.pack(fill='x',padx=9,pady=4)
+history_tree=table(f,('ID','Invoice','Date','Customer','Total','Received','Bill balance','Method'),
+                   (48,167,135,129,100,100,107,91))
+history_tree.configure(selectmode='extended',height=10,
+                       displaycolumns=('Invoice','Date','Customer','Total','Received','Bill balance','Method'))
+for col in ('Total','Received','Bill balance'):
+    history_tree.heading(col,anchor='e')
+    history_tree.column(col,anchor='e')
+ttk.Label(f,text='Double-click a bill to view it. Use Ctrl or Shift to select multiple bills for the 30-day recycle bin.',
+          foreground=MUTED,wraplength=ui.px(730)).pack(anchor='w',padx=13)
 def collectible_invoices():
     # An account payment may already cover part or all of an invoice. Leave
     # historic rows untouched and apply those credits to the oldest bills first.
@@ -2539,7 +2667,7 @@ def receive_payment():
             con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',(iid,datetime.now().isoformat(timespec='seconds'),amount,payment_method.get()))
         payment_amount.delete(0,'end');refresh_all();messagebox.showinfo('Payment saved','Customer balance updated')
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Payment error',str(ex))
-ttk.Button(bar,text='Receive Payment',command=receive_payment).grid(row=1,column=0,columnspan=6,pady=7)
+ttk.Button(bar,text='Receive payment',command=receive_payment).grid(row=1,column=3,padx=5)
 history_search.trace_add('write',lambda *_:refresh_history())
 
 def selected_history_id():
@@ -2555,16 +2683,37 @@ def view_old_bill(event=None):
     inv=con.execute('SELECT i.number,i.created,COALESCE(c.name,"Walk-in Customer"),COALESCE(c.phone,""),i.subtotal,i.tax_total,i.total,i.paid FROM invoices i LEFT JOIN customers c ON c.id=i.customer_id WHERE i.id=?',(iid,)).fetchone()
     if not inv:return messagebox.showerror('Missing record','Invoice record not found in database.')
     number,created,customer,phone,subtotal,tax,total,paid=inv
-    win=tk.Toplevel(root);win.title(f'Old Bill Viewer | {number}');win.geometry('850x630');win.minsize(650,440)
+    win=tk.Toplevel(root)
+    win.title(f'Invoice  {number}')
+    width=min(ui.px(910),win.winfo_screenwidth()-32)
+    height=min(ui.px(630),win.winfo_screenheight()-95)
+    win.geometry(f'{width}x{height}')
+    win.minsize(min(width,ui.px(690)),min(height,ui.px(410)))
     header=ttk.Frame(win,padding=14);header.pack(fill='x')
-    ttk.Label(header,text=f'INVOICE {number}',font=('Segoe UI',17,'bold'),foreground=GREEN).pack(anchor='w')
-    ttk.Label(header,text=f'Date: {created.replace("T"," ")}     Customer: {customer}     Phone: {phone}').pack(anchor='w',pady=6)
+    ttk.Label(header,text=f'Invoice  {number}',font=ui.font(22,'bold'),foreground=INK).pack(anchor='w')
+    details=ttk.Label(header,text=f'{created.replace("T"," ")}     {customer}     {phone}',wraplength=width-40)
+    details.pack(anchor='w',pady=(6,0))
+    controls=ttk.Frame(win,padding=10)
+    controls.pack(side='bottom',fill='x')
+    amounts=ttk.Label(win,text=f'Subtotal {money(subtotal)}     Tax {money(tax)}     Total {money(total)}     Received {money(paid)}     Due {money(total-paid)}',
+                      font=ui.font(16,'bold'),wraplength=width-40)
+    amounts.pack(side='bottom',anchor='w',padx=14,pady=8)
+    def resize_labels(event):
+        if event.widget is win:
+            for label in (details,amounts):
+                label.configure(wraplength=max(1,event.width-40))
+    win.bind('<Configure>',resize_labels,add='+')
     area=ttk.Frame(win,padding=10);area.pack(fill='both',expand=True)
     columns=('Description','Qty','Rate','GST %','Amount')
     tr=ttk.Treeview(area,columns=columns,show='headings',height=9)
-    for col,w in zip(columns,(290,95,110,90,125)):
-        tr.heading(col,text=col);tr.column(col,width=w,anchor='w' if col=='Description' else 'e')
-    tr.pack(fill='both',expand=True)
+    for col,w in zip(columns,(240,115,100,72,123)):
+        anchor='w' if col=='Description' else 'e'
+        tr.heading(col,text=col,anchor=anchor)
+        tr.column(col,width=ui.px(w),anchor=anchor)
+    scroll=ttk.Scrollbar(area,orient='vertical',command=tr.yview)
+    tr.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right',fill='y')
+    tr.pack(side='left',fill='both',expand=True)
     for desc,qty,rate,gst,amount,unit in rows('''
         SELECT ii.description,ii.qty,ii.rate,ii.tax_rate,ii.line_total,
                COALESCE(p.unit, CASE WHEN ii.description='Packing Bag' THEN 'Nos' ELSE '' END)
@@ -2572,13 +2721,11 @@ def view_old_bill(event=None):
         WHERE ii.invoice_id=? ORDER BY ii.id''',(iid,)):
         display_qty=f'{qty:g} {unit}'.strip()
         tr.insert('','end',values=(desc,display_qty,f'{rate:,.2f}',f'{gst:g}',f'{amount:,.2f}'))
-    ttk.Label(win,text=f'Subtotal: {money(subtotal)}     Tax: {money(tax)}     TOTAL: {money(total)}     Received: {money(paid)}     Due: {money(total-paid)}',font=('Segoe UI',11,'bold')).pack(pady=9)
-    controls=ttk.Frame(win,padding=10);controls.pack(fill='x')
-    ttk.Button(controls,text='OPEN / VIEW PDF',command=lambda:open_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='Recreate PDF',command=lambda:regenerate_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='Print preview',command=lambda:preview_thermal_pdf(iid)).pack(side='left',padx=4)
+    ttk.Button(controls,text='Open PDF',command=lambda:open_old_bill_pdf(iid)).pack(side='left',padx=5)
+    ttk.Button(controls,text='Recreate PDF',style='Soft.TButton',command=lambda:regenerate_old_bill_pdf(iid)).pack(side='left',padx=5)
+    ttk.Button(controls,text='Print preview',style='Soft.TButton',command=lambda:preview_thermal_pdf(iid)).pack(side='left',padx=4)
     ttk.Button(controls,text='Print again',command=lambda:print_old_bill_pdf(iid)).pack(side='left',padx=5)
-    ttk.Button(controls,text='Close',command=win.destroy).pack(side='right',padx=5)
+    ttk.Button(controls,text='Close',style='Soft.TButton',command=win.destroy).pack(side='right',padx=5)
 
 def existing_or_rebuilt_pdf(iid):
     path=pdf_location(iid)
@@ -2614,17 +2761,16 @@ def print_old_bill_pdf(iid=None):
     except Exception as ex:messagebox.showerror('Print old bill error',str(ex))
 
 history_tree.bind('<Double-1>',view_old_bill)
-ttk.Button(history_actions,text='View bill',command=view_old_bill).pack(side='left',padx=4)
-ttk.Button(history_actions,text='Recreate PDF',command=regenerate_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_actions,text='Print again',command=print_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_actions,text='Recycle selected',style='Danger.TButton',command=lambda:delete_history_invoice()).pack(side='left',padx=4)
+ttk.Button(history_tools,text='View bill',command=view_old_bill).pack(side='left',padx=4)
+ttk.Button(history_tools,text='Open PDF',style='Soft.TButton',command=lambda:open_selected_pdf()).pack(side='left',padx=4)
+ttk.Button(history_tools,text='Recreate PDF',style='Soft.TButton',command=regenerate_old_bill_pdf).pack(side='left',padx=4)
+ttk.Button(history_tools,text='Print again',style='Soft.TButton',command=print_old_bill_pdf).pack(side='left',padx=4)
+ttk.Button(history_tools,text='Recycle selected',style='Danger.TButton',command=lambda:delete_history_invoice()).pack(side='right',padx=4)
 
 def print_selected():
     sel=history_tree.selection()
     if sel:print_invoice(int(history_tree.item(sel[0])['values'][0]))
     else:messagebox.showinfo('Select invoice','Select an invoice from the history table')
-ttk.Button(f,text='Open PDF (selected invoice)',command=lambda:open_selected_pdf()).pack(side='right',padx=8,pady=5)
-ttk.Button(f,text='PRINT (default printer)',command=lambda:print_selected_pdf()).pack(side='right',padx=8,pady=5)
 
 # Consistent customer account calculations: invoice receipts plus standalone account receipts.
 def customer_balance(cid):
@@ -2646,7 +2792,7 @@ def customer_account_totals():
 # Historical unit costs were not stored on invoice items in earlier versions.
 pl_tab=tabs['Profit & Loss']
 ttk.Label(pl_tab,text='Profit & Loss — INTERNAL MANAGEMENT ONLY',
-          font=('Segoe UI',17,'bold'),foreground=GREEN).pack(anchor='w',padx=15,pady=(12,6))
+          font=ui.font(22,'bold'),foreground=GREEN).pack(anchor='w',padx=15,pady=(12,6))
 ttk.Label(pl_tab,text='Estimated profit uses current product cost; older invoice item costs were not saved. This is NOT audited historical profit.',
           wraplength=1000).pack(anchor='w',padx=15,pady=5)
 pl_filters=ttk.Frame(pl_tab,padding=8);pl_filters.pack(fill='x')
@@ -2654,7 +2800,7 @@ ttk.Label(pl_filters,text='From YYYY-MM-DD').pack(side='left')
 pl_from=ttk.Entry(pl_filters,width=13);pl_from.pack(side='left',padx=7)
 ttk.Label(pl_filters,text='To YYYY-MM-DD').pack(side='left')
 pl_to=ttk.Entry(pl_filters,width=13);pl_to.pack(side='left',padx=7)
-pl_summary=ttk.Label(pl_tab,text='',font=('Segoe UI',12,'bold'),justify='left')
+pl_summary=ttk.Label(pl_tab,text='',font=ui.font(16,'bold'),justify='left')
 pl_summary.pack(anchor='w',padx=18,pady=12)
 pl_tree=table(pl_tab,('Product','Sales','Estimated Cost','Estimated Gross Profit'))
 def refresh_profit_loss():
@@ -2687,7 +2833,7 @@ def refresh_profit_loss():
 ttk.Button(pl_filters,text='View Profit & Loss',command=refresh_profit_loss).pack(side='left',padx=10)
 
 # Reports
-f=tabs['Reports & Backup'];summary=ttk.Label(f,text='',font=('Segoe UI',13),justify='left');summary.pack(anchor='w',padx=20,pady=16)
+f=tabs['Reports & Backup'];summary=ttk.Label(f,text='',font=ui.font(17),justify='left');summary.pack(anchor='w',padx=20,pady=16)
 reports_ledger_tree=table(f,('Customer','Phone','Total Sales','Total Paid','Balance'))
 def refresh_reports():
     sales=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0),COALESCE(SUM(total-paid),0) FROM invoices').fetchone()
@@ -2726,7 +2872,7 @@ for name,func in [('Export Customer Ledger CSV',export_csv),('Backup Database',b
 
 # Editable shop identity; saved locally in the billing database.
 f=tabs['Shop Settings']
-ttk.Label(f,text='Shop details shown at the top of every printed bill',font=('Segoe UI',13,'bold')).pack(anchor='w',padx=15,pady=12)
+ttk.Label(f,text='Shop details shown at the top of every printed bill',font=ui.font(17,'bold')).pack(anchor='w',padx=15,pady=12)
 settings_frame=ttk.Frame(f,padding=12);settings_frame.pack(fill='x')
 settings_inputs={}
 for idx,(key,label) in enumerate([('shop_name','Shop name'),('phone','Phone numbers'),('address','Full shop address / PIN'),('email','Business email'),('website','Website'),('gstin','Business GSTIN (optional)'),('logo_path','Logo PNG file')]):
@@ -3221,7 +3367,7 @@ def purge_expired_recycle():
     for (iid,) in expired:permanently_delete_invoice(iid)
 
 recycle_tab=tabs['Recycle Bin']
-ttk.Label(recycle_tab,text='Deleted Invoices — 30-Day Recycle Bin',font=('Segoe UI',17,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=(12,4))
+ttk.Label(recycle_tab,text='Deleted Invoices — 30-Day Recycle Bin',font=ui.font(22,'bold'),foreground=GREEN).pack(anchor='w',padx=12,pady=(12,4))
 ttk.Label(recycle_tab,text='Deleted bills are excluded from sales and customer balances. Restore within 30 days; expired bills are purged when software starts.').pack(anchor='w',padx=12,pady=(0,10))
 # Reserve the bottom of the tab for actions BEFORE packing the expanding invoice list.
 # This keeps action buttons visible at Windows display scaling and smaller heights.
@@ -3441,7 +3587,7 @@ def edit_stock_cell(event):
     old=float(con.execute(f'SELECT {field} FROM products WHERE id=?',(pid,)).fetchone()[0])
     dialog=tk.Toplevel(root);dialog.title('Edit '+name);dialog.transient(root);dialog.grab_set();dialog.resizable(False,False)
     box=ttk.Frame(dialog,padding=18);box.pack()
-    ttk.Label(box,text=f'{name} — {field.upper()}',font=('Segoe UI',12,'bold')).pack(anchor='w',pady=4)
+    ttk.Label(box,text=f'{name} · {field.title()}',font=ui.font(18,'bold')).pack(anchor='w',pady=4)
     ttk.Label(box,text=f'Current value: {old:g}').pack(anchor='w')
     inp=ttk.Entry(box,width=25);inp.insert(0,str(old));inp.pack(pady=7);inp.focus_set();inp.select_range(0,'end')
     mode=tk.StringVar(value='correct')
@@ -3462,7 +3608,7 @@ def edit_stock_cell(event):
                 if field=='rate':con.execute('INSERT INTO daily_rates(product_id,changed,rate) VALUES(?,?,?)',(pid,datetime.now().isoformat(timespec='seconds'),new))
             dialog.destroy();refresh_all()
         except (ValueError,sqlite3.Error,OSError) as ex:messagebox.showerror('Update failed',str(ex),parent=dialog)
-    ttk.Button(box,text='SAVE CHANGE',command=apply).pack(pady=8)
+    ttk.Button(box,text='Save change',command=apply).pack(pady=8)
     dialog.bind('<Return>',lambda e:apply());dialog.bind('<Escape>',lambda e:dialog.destroy())
 product_tree.bind('<Double-1>',edit_stock_cell)
 
@@ -3549,16 +3695,6 @@ def share_last_bill_quick():
     if last_saved_invoice_id is None:
         return messagebox.showinfo('WhatsApp','Save a bill first, then share its colour image.')
     share_invoice_whatsapp(last_saved_invoice_id)
-ttk.Button(bottom,text='Save draft',style='Soft.TButton',command=save_bill_draft).pack(side='left')
-ttk.Button(bottom,text='Resume draft',style='Soft.TButton',command=resume_bill_draft).pack(side='left',padx=5)
-ttk.Button(bottom,text='Save + print',command=save_and_print).pack(side='right')
-ttk.Button(bottom,text='Save + open PDF',style='Accent.TButton',command=create_invoice).pack(side='right',padx=6)
-last_actions=ttk.Frame(tabs['New Bill'])
-last_actions.pack(fill='x',padx=10,pady=(3,10))
-last_bill_text=tk.StringVar(value='Last saved bill')
-ttk.Label(last_actions,textvariable=last_bill_text,foreground=MUTED).pack(side='left')
-ttk.Button(last_actions,text='Print last bill',style='Soft.TButton',command=print_last_saved_bill).pack(side='right')
-ttk.Button(last_actions,text='WhatsApp last bill',style='Soft.TButton',command=share_last_bill_quick).pack(side='right',padx=6)
 
 # Payment shortcut: open the existing customer ledger rather than duplicating payment logic.
 def quick_customer_payment():
@@ -3582,7 +3718,7 @@ def show_low_stock():
     data=rows("SELECT name,unit,stock FROM products WHERE active=1 AND stock<? ORDER BY stock,name",(limit,))
     low_stock_text.set(f'Low stock items: {len(data)} (below {limit:g} in each product unit)')
     messagebox.showinfo('Low stock', '\n'.join(f'{n}: {q:g} {u}' for n,u,q in data) if data else 'No products below threshold')
-ttk.Button(low_stock_bar,text='CHECK LOW STOCK',command=show_low_stock).pack(side='left',padx=8)
+ttk.Button(low_stock_bar,text='Check low stock',style='Soft.TButton',command=show_low_stock).pack(side='left',padx=8)
 
 # Daily closing report: sales, cash collection, expenses, and inventory movements.
 closing_frame=ttk.LabelFrame(tabs['Reports & Backup'],text='Daily Closing Report',padding=8)
@@ -4014,6 +4150,7 @@ def refresh_all():
     else:stock_preview()
     refresh_combo(purchase_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
     refresh_combo(daily_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
+ui.scale_tables([page for key,page in tabs.items() if key not in ('Dashboard','New Bill')])
 refresh_all()
 selected_product()
 nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
@@ -4022,6 +4159,7 @@ highlight_active_tab()
 refresh_clock()
 if __name__ == '__main__':
     try:
+        if os.name=='nt':root.state('zoomed')
         root.mainloop()
     finally:
         con.close()
