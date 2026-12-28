@@ -1,11 +1,23 @@
-AS Coconut Traders | Premium Billing V82.2 | Windows x64
+AS Coconut Traders | Premium Billing V82.3 | Windows x64
 
 Close the old app. Keep a separate backup of the entire folder
 %LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start
 before upgrading. Use the same Windows account as before.
 
-Run AS_Coconut_Traders_Setup_V82.2.exe, or extract the whole portable ZIP
-and open AS_Coconut_Traders_Billing.exe beside its _internal folder.
+Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.3.exe once.
+Keep desktop shortcuts selected. For the portable edition, extract the
+whole portable ZIP. Keep all three EXEs together beside _internal.
+
+ASCT Sales (blue)                  ASCT_Sales.exe
+ASCT Purchase & Stock (green)      ASCT_Stock.exe
+ASCT Owner Dashboard (purple)      ASCT_Owner.exe
+
+Open Sales or Purchase & Stock first under the usual Windows account.
+The dashboard automatically reads both apps. Use the date filters and
+double-click a sale to check its items. Stock always shows live quantity.
+Profit uses the product cost when a bill is saved. Older bills use
+current product cost as an estimate. A missing cost can overstate profit.
+
 Do not run old and new versions at the same time. Do not reset the business.
 If your shop, recent bills or balances look wrong, close the app before
 posting new sales and check the original folder and Windows account.
@@ -14,7 +26,12 @@ Use the header minus and plus buttons to adjust text size from 90% to 140%.
 Click the percentage or press Ctrl+0 to reset to 100%.
 Use the menu button to expand the navigation on smaller displays.
 
-Press F2 for New Bill. Use Ctrl+S to save and open the PDF.
+In Sales, press F2 for New Bill. Bill date defaults to today.
+For a late bill, select Yesterday or pick a day in the calendar.
+Check the date before saving. The new invoice, receipt and stock movement
+use that date. A saved draft retains its date. A new bill resets to today.
+Review any closing report already sent for the chosen day.
+In Sales, use Ctrl+S to save and open the PDF.
 Use the language button near the zoom controls to change the app language,
 bill language and portrait paper size. Choose Tamil or English for each.
 Use A6 (105 x 148 mm) or A5 (148 x 210 mm) and click Save.

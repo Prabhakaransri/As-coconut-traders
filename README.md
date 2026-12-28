@@ -1,20 +1,28 @@
-# AS Coconut Traders · Premium Billing V82.2
+# AS Coconut Traders · V82.3 for Windows x64
 
-Windows desktop billing, customer accounts, supplier purchases and stock. This update builds on V81 Rev-1 (`d31c0f7`). The original logo, existing data directory and all 14 screens are retained.
+One installation adds three separate apps. All three use the same local SQLite database in the same Windows account. They can run at the same time, without a server or cloud sync.
+
+| Shortcut | Work |
+| --- | --- |
+| **ASCT Sales** (blue) | Create and print bills, collect customer payments, review sales, save expenses, back up and change shop settings. |
+| **ASCT Purchase & Stock** (green) | Enter supplier purchases and payments, maintain prices and inventory, and check daily stock and packing bags. |
+| **ASCT Owner Dashboard** (purple) | Review sales, purchases, current stock, net profit and itemised sales without editing business data. |
+
+Open Sales or Purchase & Stock to initialise a new shop. Owner Dashboard reconnects automatically. You can open one Sales and one Purchase & Stock window at a time. These shortcuts separate tasks for convenience. Anyone who can sign into this Windows account can open the editors.
 
 ## Upgrade safely
 
 1. Close all previous versions. Copy the entire `%LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start` folder to a safe location. This includes the database, local receipts, settings and owner files.
-2. Use the Windows x64 installer, or extract the entire portable folder and run `AS_Coconut_Traders_Billing.exe`. Keep the adjacent `_internal` folder. Use your usual Windows account.
-3. Before the first V82 schema change the app takes a verified SQLite backup in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
+2. Extract the Setup ZIP and run `AS_Coconut_Traders_Setup_V82.3.exe` once. Keep desktop shortcuts selected. For a portable installation, extract the entire portable ZIP together. Keep `ASCT_Sales.exe`, `ASCT_Stock.exe`, `ASCT_Owner.exe` and `_internal` together. Use your usual Windows account.
+3. Before the first V82.3 schema change the app takes a verified SQLite backup in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
 4. Verify shop identity, recent bills, customer balances and quantities. If a familiar account appears blank, close the app and check your Windows profile and original folder before entering any transactions. Never use **Complete business reset** to upgrade.
 5. Check one existing bill in **Bill history → View bill → Print preview**. Match the printer tray to the selected A6 or A5 size. Physical printing depends on the installed printer and PDF viewer. WhatsApp messages and attachments need manual review and sending.
 
-To roll back, close both versions and retain a separate copy of the whole V82 data folder. Restore the full pre-upgrade folder alongside your old application only after accounting for any transactions added since the backup. A database snapshot alone does not include external receipts or owner PIN files.
+To roll back, close all three apps and any older version and retain a separate copy of the whole V82 data folder. Restore the full pre-upgrade folder alongside your old application only after accounting for any transactions added since the backup. A database snapshot alone does not include external receipts or owner PIN files.
 
 ## Language and print
 
-Use **தமிழ் / EN** in the header, the label beside **Bill total**, or **Shop settings → Language & print**. Choose the app language and bill language independently. Choose portrait **A6** (105 × 148 mm) or **A5** (148 × 210 mm), then click **சேமி / Save**. The initial settings are English in both places and A6. Preferences stay in the current Windows account. Changing the language leaves the current cart open.
+In Sales, use **தமிழ் / EN** in the header, the label beside **Bill total**, or **Shop settings → Language & print**. Choose the app language and bill language independently. Choose portrait **A6** (105 × 148 mm) or **A5** (148 × 210 mm), then click **சேமி / Save**. The initial settings are English in both places and A6. Preferences stay in the current Windows account. Changing the language leaves the current cart open. In Purchase & Stock and Owner Dashboard the language button switches the local interface between English and Tamil without changing the print settings.
 
 Bill PDFs, previews, direct printing, WhatsApp bill images and customer statement PDFs use the output settings. Fixed-size sheets continue on additional pages when necessary. Print preview uses the monochrome print layout. The app asks the default Windows printer for the selected paper on that job. If the driver cannot confirm the size before printing, the app opens the PDF for manual printing instead. Check paper and use Actual size. Check the print queue before retrying a failed job.
 
@@ -22,9 +30,24 @@ The four bill variants have separate filenames, for example `_A5_TA.pdf`. Older 
 
 ## Display settings
 
-V82.2 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
+V82.3 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
 
-The menu collapses to icons on smaller displays. Hover over an icon to see the page name or click the menu button next to the page title to expand it. Scroll to reach the lower panels. On the dashboard, choose Sales or Collections and point at a day for the exact amount.
+The menu collapses to icons on smaller displays. Hover over an icon to see the page name or click the menu button next to the page title to expand it. Scroll to reach the lower panels.
+
+## Billing for an earlier day
+
+In **Sales → New Bill → Bill date**, select **Yesterday** or choose the day from the calendar. You can also type `YYYY-MM-DD`. Check the highlighted date before saving. Pick **Today** to return to the current date.
+
+- The date applies to a new invoice, its payment and any extra advance entered on that bill. Later payments taken separately use their own dates. The invoice number uses the chosen day and the next unique sequence number. The time comes from the PC clock.
+- The date appears in the PDF, daily sales, customer ledger, daily closing and stock register. The stock audit records when the quantity actually changed. Stock is checked against current availability. Check the opening balance and receipts for a past day if a late entry makes its closing stock negative.
+- Drafts keep their date. Saving or clearing a bill resets the next bill to today. Invalid dates, future dates and dates before the last bulk reset for a billed product are blocked.
+- Previously issued bills and saved PDF copies retain their original details. Review the daily closing for the affected day and prepare a revised report if one was sent.
+
+## Purchases and owner view
+
+Choose the supplier and enter the product, quantity and cost. **Add item** stages another line. **Save purchase** or **Ctrl+S** also includes the last filled line. Review the displayed total and confirm once. Sales and Purchase & Stock refresh each other's stock within a few seconds. If a quantity changed while you were entering a stock correction, reselect the item before saving.
+
+In Owner Dashboard, use the date controls and double-click a sale to see the products, quantities, rates and totals. On a narrow screen switch between sales and stock. Inventory quantities and value always reflect **current stock** at the current recorded unit cost. The other totals use the chosen period. Sales include GST. Net profit uses sales before GST minus the cost of the items sold and recorded expenses. The app records the product cost at the time a new bill is saved, including late entries. Bills without a saved cost use the current cost as an estimate. Missing or zero costs can overstate profit.
 
 ## Daily work
 
@@ -39,4 +62,6 @@ The menu collapses to icons on smaller displays. Hover over an icon to see the p
 
 Install Python 3.13 with Tk, then run `python -m pip install -r requirements-build.txt`, `python -m unittest discover -s tests -v` and `python RUN_AUTOMATED_TESTS.py`. For a headless Linux run install Xvfb, xauth and DejaVu Sans. The test runner isolates each suite under a new temporary LOCALAPPDATA directory. It does not print or send messages.
 
-Run `BUILD_WINDOWS11.bat` for a local build. The V82.2 Windows workflow also checks packaged artwork and launches the EXE with a fresh database before compiling the installer. Keep databases, customer data, backup files and real receipts out of Git.
+For source use, launch `python AS_Coconut_Traders_Billing.py`, `python AS_Coconut_Traders_Billing.py --stock` or `python asct_owner.py`. Use a disposable LOCALAPPDATA directory for testing.
+
+Run `BUILD_WINDOWS11.bat` for a local build. The Windows workflow checks the packaged artwork, launches all three apps together, compiles the installer, then checks the installed EXEs in a separate temporary directory. Keep databases, customer data, backup files and real receipts out of Git.

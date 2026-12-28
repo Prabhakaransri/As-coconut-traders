@@ -22,6 +22,7 @@ dist/
 *.log
 Installer_Output/
 *.spec
+!ASCT.spec
 current_bill_draft.json
 Owner_Security/
 Customer_Bills/

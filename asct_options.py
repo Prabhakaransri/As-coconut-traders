@@ -6,10 +6,12 @@ from pathlib import Path
 
 
 class BillingOptions:
-    def __init__(self,data):
-        self.path=data/'language_print.json'
+    def __init__(self,data,role='sales'):
+        defaults=data/'language_print.json'
+        self.path=data/f'language_{role}.json' if role in ('stock','owner') else defaults
         try:
-            saved=json.loads(self.path.read_text(encoding='utf-8-sig'))
+            source=self.path if self.path.exists() else defaults
+            saved=json.loads(source.read_text(encoding='utf-8-sig'))
         except (OSError,ValueError):
             saved={}
         if not isinstance(saved,dict):saved={}

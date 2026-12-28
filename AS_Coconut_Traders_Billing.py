@@ -8,17 +8,31 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 
 from asct_bill import Bill
+from asct_date import BillDatePicker, parse_bill_date
 from asct_options import BillingOptions
+from asct_roles import LocalLock, launch_role
 from asct_language import Localizer, Dialogs, ChoiceBox
 import asct_printer
 from asct_dashboard import Dashboard
 from asct_display import Display, enable_native_dpi
 from asct_ui import Navigation, Header, Panel, Action, configure, GREEN, BLUE, BG, INK, MUTED, EDGE, WHITE
 enable_native_dpi()
-APP='AS Coconut Traders | Premium Billing V82.2'
+ROLE=launch_role(__name__,globals().get('ASCT_ROLE'))
+APP={'sales':'ASCT Sales  |  V82.3','stock':'ASCT Stock  |  Purchase & Stock  |  V82.3',
+     'full':'AS Coconut Traders | Premium Billing V82.3'}[ROLE]
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
-billing_options=BillingOptions(DATA)
+billing_options=BillingOptions(DATA,role=ROLE)
+startup_lock=LocalLock(DATA,'startup')
+role_lock=LocalLock(DATA,ROLE)
+if ROLE!='full':
+    if not role_lock.acquire():
+        messagebox.showinfo(APP,'This app is already open. Select its window on the taskbar.')
+        raise SystemExit(0)
+    if not startup_lock.acquire(25):
+        messagebox.showerror(APP,'Another app is preparing your data. Please reopen this app in a moment.')
+        raise SystemExit(1)
+
 DB=DATA/'billing.db'
 con=sqlite3.connect(DB,timeout=10)
 
@@ -45,11 +59,11 @@ def verified_backup(path):
     finally:
         tmp.unlink(missing_ok=True)
 
-# Capture the original schema as well as customer data before the first V82 migration.
-if DB.stat().st_size and not con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_postings'").fetchone():
+# Preserve a verified pre-upgrade copy, including installations already on V82.
+if DB.stat().st_size and con.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('stock_postings','sale_costs')").fetchone()[0]<2:
     try:
-        verified_backup(DATA/'Backups'/f'Before_V82_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
+        verified_backup(DATA/'Backups'/f'Before_V82_3_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
     except Exception as exc:
         messagebox.showerror('Upgrade paused',f'Could not back up the existing database.\n{exc}')
         con.close()
@@ -61,6 +75,9 @@ CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,p
 CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,unit TEXT NOT NULL DEFAULT 'Nos',stock REAL NOT NULL DEFAULT 0,cost REAL NOT NULL DEFAULT 0,rate REAL NOT NULL DEFAULT 0,hsn TEXT DEFAULT '',tax REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY,number TEXT UNIQUE NOT NULL,customer_id INTEGER,created TEXT NOT NULL,subtotal REAL NOT NULL,tax_total REAL NOT NULL,total REAL NOT NULL,paid REAL NOT NULL DEFAULT 0,notes TEXT,FOREIGN KEY(customer_id) REFERENCES customers(id));
 CREATE TABLE IF NOT EXISTS invoice_items(id INTEGER PRIMARY KEY,invoice_id INTEGER NOT NULL,product_id INTEGER,description TEXT NOT NULL,qty REAL NOT NULL,rate REAL NOT NULL,tax_rate REAL NOT NULL,line_total REAL NOT NULL,FOREIGN KEY(invoice_id) REFERENCES invoices(id));
+CREATE TABLE IF NOT EXISTS sale_costs(
+ item_id INTEGER PRIMARY KEY REFERENCES invoice_items(id) ON DELETE CASCADE,
+ unit_cost REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY,invoice_id INTEGER NOT NULL,created TEXT NOT NULL,amount REAL NOT NULL,method TEXT,FOREIGN KEY(invoice_id) REFERENCES invoices(id));
 CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY,created TEXT NOT NULL,supplier TEXT,product_id INTEGER NOT NULL,qty REAL NOT NULL,unit_cost REAL NOT NULL,amount REAL NOT NULL,FOREIGN KEY(product_id) REFERENCES products(id));
 CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY,created TEXT NOT NULL,description TEXT NOT NULL,amount REAL NOT NULL);
@@ -313,10 +330,22 @@ def opening_amount(cid):
     if not cid:return 0.
     r=con.execute('SELECT amount FROM customer_opening_balances WHERE customer_id=?',(cid,)).fetchone()
     return float(r[0]) if r else 0.
-def customer_account_position(customer_id):
+def customer_account_position(customer_id,through=None):
     if not customer_id:return (0.0,0.0)
-    due=con.execute('SELECT COALESCE(SUM(total-paid),0) FROM invoices WHERE customer_id=?',(customer_id,)).fetchone()[0]
-    deposits=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE customer_id=?',(customer_id,)).fetchone()[0]
+    if through:
+        # An old invoice's cached paid total can include later collections. Use
+        # the same dated receipts as the customer ledger and closing report.
+        due,deposits=con.execute('''SELECT
+            (SELECT COALESCE(SUM(total),0) FROM invoices
+             WHERE customer_id=:cid AND REPLACE(created,' ','T')<=:stamp),
+            (SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN invoices i ON i.id=p.invoice_id
+             WHERE i.customer_id=:cid AND REPLACE(p.created,' ','T')<=:stamp)
+            + (SELECT COALESCE(SUM(amount),0) FROM customer_payments
+               WHERE customer_id=:cid AND REPLACE(created,' ','T')<=:stamp)''',
+            {'cid':customer_id,'stamp':through}).fetchone()
+    else:
+        due=con.execute('SELECT COALESCE(SUM(total-paid),0) FROM invoices WHERE customer_id=?',(customer_id,)).fetchone()[0]
+        deposits=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments WHERE customer_id=?',(customer_id,)).fetchone()[0]
     net=round(float(due)-float(deposits)+opening_amount(customer_id),2)
     return (max(0,net),max(0,-net))
 
@@ -392,15 +421,17 @@ def fill(tree,data):
 root=tk.Tk()
 root.title(APP)
 ui=Display(root,DATA)
+ui.role=ROLE
 locale=ui.locale=Localizer(root,ui,billing_options)
 messagebox=Dialogs(messagebox,locale)
 root.geometry(f'{min(ui.px(1480),root.winfo_screenwidth()-20)}x{min(ui.px(950),root.winfo_screenheight()-80)}')
 root.minsize(920,570)
 style=configure(root,ui)
 def navigate(name):
-    nb.select(tab_pages[name])
+    if name in nav.buttons:nb.select(tab_pages[name])
 nav=Navigation(root,ui,BASE_DIR/'AS_Coconut_Traders_Header_Logo.png',navigate)
-page_title=tk.StringVar(value='Dashboard')
+home_page=next(iter(nav.buttons))
+page_title=tk.StringVar(value=home_page)
 today_text=tk.StringVar()
 header=Header(root,ui,page_title,today_text,nav.toggle,lambda:backup(),lambda:navigate('New Bill'))
 nb=ttk.Notebook(root,style='NoTabs.TNotebook')
@@ -411,7 +442,8 @@ tab_canvases={}
 
 def add_scrollable_page(name):
     page=ttk.Frame(nb)
-    nb.add(page,text=name)
+    if name in nav.buttons:nb.add(page,text=name)
+    else:page._inactive_page=True
     canvas=tk.Canvas(page,bg=BG,highlightthickness=0,borderwidth=0)
     scroll=ttk.Scrollbar(page,orient='vertical',command=canvas.yview)
     xscroll=ttk.Scrollbar(page,orient='horizontal',command=canvas.xview)
@@ -427,7 +459,7 @@ def add_scrollable_page(name):
         # Some legacy forms have wide tables. Keep their actions reachable at any DPI.
         natural=content.winfo_reqwidth()
         if name=='Dashboard':natural=ui.px(575)
-        if name=='New Bill':natural=ui.px(685)
+        if name in ('New Bill','Purchases'):natural=ui.px(685)
         width=max(available,natural)
         if width>available:
             xscroll.grid(row=1,column=0,sticky='ew')
@@ -444,7 +476,7 @@ def add_scrollable_page(name):
     ui.listen(lambda:canvas.after_idle(resize_content))
     return content
 
-for name in ('Dashboard','Daily & Customer Sales','Customer Ledger','New Bill','Customers','Products & Stock','Daily Stock Register','Purchases','Packing Bags','Payments & History','Reports & Backup','Recycle Bin','Shop Settings','Profit & Loss'):
+for name in dict.fromkeys([*nav.buttons,*(item for _,names in Navigation.groups for item in names)]):
     add_scrollable_page(name)
 
 def scroll_current_page(event):
@@ -467,7 +499,9 @@ def highlight_active_tab(event=None):
     name=nb.tab(nb.select(),'text')
     nav.highlight(name)
     page_title.set(name)
-    if name=='New Bill':
+    if ROLE=='stock':
+        header.primary.set(command=lambda:navigate('Products & Stock' if name=='Purchases' else 'Purchases'))
+    elif name=='New Bill':
         header.primary.set(command=create_invoice)
         refresh_account_preview()
     else:
@@ -477,6 +511,10 @@ def highlight_active_tab(event=None):
         refresh_ledger()
         refresh_account_payment_history()
     elif name=='Dashboard':refresh_dashboard()
+    elif name=='Purchase history':refresh_purchases()
+    elif name=='Packing Bags':refresh_bag_management()
+    elif name=='Supplier accounts':refresh_supplier_accounts();v66_refresh_management()
+    elif name=='Daily Stock Register' and valid_stock_date():refresh_daily_stock_register()
     elif name=='Daily & Customer Sales':
         refresh_sales_customers()
         refresh_sales_report()
@@ -489,7 +527,8 @@ def refresh_clock():
     formatted=today.strftime('%a, %d %b %Y')
     if formatted!=today_text.get():
         today_text.set(formatted)
-        refresh_dashboard()
+        bill_calendar.rollover()
+        if ROLE=='full':refresh_dashboard()
     bill_datetime.set(today.strftime('%d %b %Y   %I:%M %p'))
     root.after(30000,refresh_clock)
 
@@ -499,10 +538,11 @@ def dashboard_invoice():
     if not selected:return messagebox.showinfo('Open invoice','Select an invoice first.')
     open_old_bill_pdf(int(selected[0]))
 
-overview=Dashboard(dashboard,ui,navigate,money,dashboard_invoice,lambda:delete_dashboard_invoice())
-metric_labels=overview.metrics
-recent_tree=overview.recent
-sales_chart=overview.chart
+if ROLE=='full':
+    overview=Dashboard(dashboard,ui,navigate,money,dashboard_invoice,lambda:delete_dashboard_invoice())
+    metric_labels=overview.metrics
+    recent_tree=overview.recent
+    sales_chart=overview.chart
 
 def balance_totals():
     balances=customer_account_totals()
@@ -512,6 +552,7 @@ def balance_totals():
     return balances,due,advance
 
 def refresh_dashboard():
+    if ROLE!='full':return
     sales,received=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0) FROM invoices').fetchone()
     received+=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
     balances,due,advance=balance_totals()
@@ -1117,12 +1158,16 @@ def selected_stock_product_id():
     try:return product_display_id_map.get(int(product_tree.item(selected[0],'values')[0]))
     except (ValueError,IndexError):return None
 
+loaded_stock=None
+stock_conflict='Stock has changed. Select the product again to see the current stock.'
 def load_product_for_edit(_=None):
+    global loaded_stock
     pid=selected_stock_product_id()
     refresh_product_action_state()
     if pid is None:return
     r=con.execute('SELECT name,unit,stock,cost,rate,hsn,tax FROM products WHERE id=?',(pid,)).fetchone()
     if r:
+        loaded_stock=(pid,float(r[2]))
         for widget,value in zip((p_name,p_unit,p_stock,p_cost,p_rate,p_hsn,p_tax),r):
             if widget is p_name:widget.set(str(value if value is not None else ''))
             else:widget.delete(0,'end');widget.insert(0,str(value if value is not None else ''))
@@ -1148,6 +1193,8 @@ def update_product():
                 return
         new_stock=round(num(p_stock.get() or '0'),4)
         old_stock=float(current[1] or 0)
+        if loaded_stock and loaded_stock[0]==pid and old_stock!=loaded_stock[1]:
+            return messagebox.showwarning('Stock changed',stock_conflict)
         difference=round(new_stock-old_stock,4)
         if tax>100:raise ValueError('GST % cannot exceed 100')
         if abs(difference)>0.000001:
@@ -1158,8 +1205,9 @@ def update_product():
                 'A stock adjustment will be recorded. Continue?',icon='warning'):return
         now=datetime.now().isoformat(timespec='seconds')
         with con:
-            con.execute('UPDATE products SET name=?,unit=?,stock=?,cost=?,rate=?,hsn=?,tax=? WHERE id=?',
-                (name,p_unit.get().strip() or 'Nos',new_stock,cost,rate,p_hsn.get().strip(),tax,pid))
+            changed=con.execute('UPDATE products SET name=?,unit=?,stock=?,cost=?,rate=?,hsn=?,tax=? WHERE id=? AND stock=?',
+                (name,p_unit.get().strip() or 'Nos',new_stock,cost,rate,p_hsn.get().strip(),tax,pid,old_stock))
+            if not changed.rowcount:raise ValueError(stock_conflict)
             if abs(difference)>0.000001:
                 con.execute('INSERT INTO stock_adjustments(product_id,created,old_stock,new_stock,difference,reason) '
                     'VALUES(?,?,?,?,?,?)',(pid,now,old_stock,new_stock,difference,
@@ -1180,13 +1228,16 @@ def adjust_stock():
         row=con.execute('SELECT name,stock FROM products WHERE id=?',(pid,)).fetchone()
         if not row:return
         old=float(row[1]);diff=round(new-old,4)
+        if loaded_stock and loaded_stock[0]==pid and old!=loaded_stock[1]:
+            return messagebox.showwarning('Stock changed',stock_conflict)
         if abs(diff)<0.000001:return messagebox.showinfo('No change','New stock is same as existing stock.')
         if not messagebox.askyesno('Confirm stock adjustment',f'{row[0]}\nOld stock: {old:g}\nNew stock: {new:g}\nDifference: {diff:+g}\nReason: {reason}\n\nSave this stock correction?'):return
         with con:
-            con.execute('UPDATE products SET stock=? WHERE id=?',(new,pid))
+            if not con.execute('UPDATE products SET stock=? WHERE id=? AND stock=?',(new,pid,old)).rowcount:
+                raise ValueError(stock_conflict)
             con.execute('INSERT INTO stock_adjustments(product_id,created,old_stock,new_stock,difference,reason) VALUES(?,?,?,?,?,?)',(pid,datetime.now().isoformat(timespec='seconds'),old,new,diff,reason))
         refresh_all();messagebox.showinfo('Saved','Stock corrected and recorded in adjustment history.')
-    except ValueError as ex:messagebox.showerror('Stock error',str(ex))
+    except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Stock error',str(ex))
 
 def toggle_product_active():
     pid=selected_stock_product_id()
@@ -1273,6 +1324,7 @@ con.execute("""CREATE TABLE IF NOT EXISTS bulk_product_reset_items (
 con.commit()
 
 def reset_all_stock_and_price():
+    version=con.execute('PRAGMA data_version').fetchone()
     product_rows=con.execute(
         'SELECT id,name,stock,cost,rate FROM products ORDER BY id').fetchall()
     if not product_rows:
@@ -1305,6 +1357,9 @@ def reset_all_stock_and_price():
             raise RuntimeError('Database backup was not created.')
         now=datetime.now().isoformat(timespec='seconds')
         with con:
+            con.execute('BEGIN IMMEDIATE')
+            if version!=con.execute('PRAGMA data_version').fetchone():
+                raise ValueError(stock_conflict)
             cursor=con.execute(
                 'INSERT INTO bulk_product_resets(created,backup_path,product_count,reason) '
                 'VALUES(?,?,?,?)',
@@ -1350,81 +1405,267 @@ ttk.Label(reset_all_frame,
     foreground='#853B1A',wraplength=ui.px(460)).pack(side='left',padx=10)
 
 # Purchases
-f=tabs['Purchases'];form=ttk.LabelFrame(f,text='Record Supplier Purchase / Stock Inward',padding=10);form.pack(fill='x',padx=8,pady=8)
-supplier=entry(form,'Supplier name',0);purchase_product=ttk.Combobox(form,state='readonly',width=32);ttk.Label(form,text='Product').grid(row=0,column=2);purchase_product.grid(row=0,column=3,padx=5)
-purchase_qty=entry(form,'Quantity',1);purchase_cost=entry(form,'Unit cost',1,1)
-purchase_paid=entry(form,'Paid now (₹)',2)
-purchase_method=ChoiceBox(form,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card','Credit'],width=18)
-purchase_method.set('Cash');ttk.Label(form,text='Payment method').grid(row=2,column=2);purchase_method.grid(row=2,column=3,padx=5)
-# V74: Grouped purchases have one supplier and one purchase header, with separate stock lines.
-v74_frame=ttk.LabelFrame(f,text='Multi-Product Purchase / Grouped History',padding=8)
-v74_frame.pack(fill='x',padx=8,pady=6)
-v74_group_tree=ttk.Treeview(v74_frame,columns=('Purchase #','Date','Supplier','Items','Total','Initial Paid'),show='headings',height=4,selectmode='browse')
-for _col,_width in [('Purchase #',90),('Date',155),('Supplier',170),('Items',75),('Total',145),('Initial Paid',145)]:
-    v74_group_tree.heading(_col,text=_col);v74_group_tree.column(_col,width=_width)
-v74_group_tree.pack(fill='x')
-
-purchase_tree=table(f,('Date','Supplier','Product','Quantity','Unit cost','Amount','Paid','Balance'))
-# Staging items is in memory; no stock or financial change until Save All.
+f=tabs['Purchases']
+stock_mode=ROLE=='stock'
+history_page=tabs.get('Purchase history',f)
+accounts_page=tabs.get('Supplier accounts',f)
+purchase_methods=('Cash','UPI','Bank Transfer','Card','Credit')
 v74_cart=[]
-v74_cart_frame=ttk.Frame(v74_frame);v74_cart_frame.pack(fill='x',pady=5)
-v74_cart_tree=ttk.Treeview(v74_cart_frame,columns=('Product','Qty','Unit cost','Total'),show='headings',height=3,selectmode='extended')
-for _col,_w in [('Product',230),('Qty',100),('Unit cost',110),('Total',130)]:
-    v74_cart_tree.heading(_col,text=_col);v74_cart_tree.column(_col,width=_w)
-v74_cart_tree.pack(side='left',fill='x',expand=True)
+
+def purchase_caption(parent,text,size=14,color=MUTED):
+    return tk.Label(parent,text=text,bg=WHITE,fg=color,bd=0,padx=0,pady=0,
+                    font=ui.font(size,'bold'),anchor='w')
+
+def purchase_panel(parent):
+    panel=Panel(parent,ui,padx=16,pady=13)
+    panel.pack(fill='x',padx=ui.px(12),pady=ui.px(6))
+    return panel.body
+
+def purchase_field(label,widget,col,weight):
+    row=widget.master
+    row.columnconfigure(col,weight=weight)
+    purchase_caption(row,label).grid(row=0,column=col,sticky='w',padx=5,pady=(0,6))
+    widget.grid(row=1,column=col,sticky='ew',padx=5)
+    return widget
+
+def purchase_table(parent,columns,height,selection='browse'):
+    box=tk.Frame(parent,bg=WHITE)
+    box.pack(fill='x')
+    tree=ttk.Treeview(box,columns=tuple(columns),show='headings',height=height,selectmode=selection)
+    for col,width in columns.items():
+        align='e' if col in ('Qty','Quantity','Unit cost','Total','Initial Paid','Amount','Paid','Balance',
+                             'Purchase Total','Payments','Outstanding') else 'w'
+        if col in ('Qty','Unit'):align='center'
+        tree.heading(col,text=col,anchor=align)
+        tree.column(col,width=width,anchor=align)
+    scroll=ttk.Scrollbar(box,orient='vertical',command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right',fill='y')
+    tree.pack(fill='x',expand=True)
+    tree.tag_configure('alt',background='#F6F9F8')
+    return tree
+
+if stock_mode:
+    form=purchase_panel(f)
+    supplier=purchase_field('Supplier name',ttk.Combobox(form,width=13),0,4)
+    purchase_method=purchase_field('Payment method',ChoiceBox(form,locale,state='readonly',
+                                     values=purchase_methods,width=12),1,2)
+    purchase_payment=tk.StringVar()
+    purchase_paid=purchase_field('Paid now (₹)',ttk.Entry(form,width=9,textvariable=purchase_payment),2,2)
+    Action(form,ui,'Pay in full',lambda:pay_purchase_total(),kind='soft',size=14,pad=10).grid(
+        row=1,column=3,padx=5,sticky='ew')
+
+    purchase_entry=purchase_panel(f)
+    purchase_selected=tk.StringVar()
+    purchase_quantity=tk.StringVar()
+    purchase_price=tk.StringVar()
+    purchase_product=purchase_field('Product',ttk.Combobox(purchase_entry,state='readonly',
+                                      width=16,textvariable=purchase_selected),0,6)
+    purchase_qty=purchase_field('Quantity',ttk.Entry(purchase_entry,width=6,textvariable=purchase_quantity),1,1)
+    purchase_unit=purchase_caption(purchase_entry,'',15,INK)
+    purchase_unit.grid(row=1,column=2,padx=3,sticky='w')
+    purchase_cost=purchase_field('Unit cost',ttk.Entry(purchase_entry,width=8,textvariable=purchase_price),3,2)
+    Action(purchase_entry,ui,'Add item',lambda:v74_add_line(),glyph='plus',size=14,pad=10).grid(
+        row=1,column=4,padx=5,sticky='ew')
+    def show_purchase_unit(*args):
+        record=con.execute('SELECT unit FROM products WHERE id=?',(combo_id(purchase_selected.get()),)).fetchone()
+        locale.update(purchase_unit,record[0] if record else '')
+    purchase_selected.trace_add('write',show_purchase_unit)
+    supplier.bind('<Return>',lambda e:purchase_product.focus_set())
+    purchase_product.bind('<<ComboboxSelected>>',lambda e:purchase_qty.focus_set())
+    purchase_qty.bind('<Return>',lambda e:purchase_cost.focus_set())
+    purchase_cost.bind('<Return>',lambda e:v74_add_line())
+
+    v74_cart_frame=purchase_panel(f)
+    v74_actions=tk.Frame(v74_cart_frame,bg=WHITE)
+    v74_actions.pack(fill='x',pady=(0,8))
+    purchase_count=purchase_caption(v74_actions,'Items (0)',18,INK)
+    purchase_count.pack(side='left')
+    Action(v74_actions,ui,'Remove item',lambda:v74_remove_line(),kind='soft',size=14,
+           height=34,pad=10).pack(side='right')
+    v74_cart_tree=purchase_table(v74_cart_frame,{'Product':196,'Qty':90,'Unit':65,'Unit cost':116,'Total':140},
+                                 5,'extended')
+    ui.scale_tables([v74_cart_tree])
+    def fit_purchase_rows(event=None):
+        available=tab_canvases['Purchases'].winfo_height()
+        visible=min(8,max(2,(available-ui.px(415))//ui.px(39)))
+        if int(v74_cart_tree['height'])!=visible:v74_cart_tree.configure(height=visible)
+    tab_canvases['Purchases'].bind('<Configure>',fit_purchase_rows,add='+')
+    ui.listen(fit_purchase_rows)
+    tk.Frame(v74_cart_frame,bg=EDGE,height=1).pack(fill='x',pady=12)
+    purchase_summary=tk.Frame(v74_cart_frame,bg=WHITE)
+    purchase_summary.pack(fill='x')
+    for col,heading in enumerate(('Purchase Total','Balance due')):
+        purchase_summary.columnconfigure(col,weight=1,uniform='purchase')
+        purchase_caption(purchase_summary,heading).grid(row=0,column=col,sticky='w')
+    purchase_total_label=purchase_caption(purchase_summary,money(0),26,GREEN)
+    purchase_total_label.grid(row=1,column=0,sticky='w')
+    purchase_balance_label=purchase_caption(purchase_summary,money(0),23,INK)
+    purchase_balance_label.grid(row=1,column=1,sticky='w')
+    purchase_save=Action(purchase_summary,ui,'Save purchase',lambda:save_purchase_form(),glyph='save',height=46)
+    purchase_save.grid(row=0,rowspan=2,column=2,sticky='e')
+
+    v74_frame=purchase_panel(history_page)
+    purchase_caption(v74_frame,'Grouped purchases',18,INK).pack(anchor='w',pady=(0,10))
+    v74_group_tree=purchase_table(v74_frame,{'Purchase #':106,'Date':158,'Supplier':165,'Items':70,
+                                           'Total':110,'Initial Paid':112,'Method':135},4)
+    purchase_manage_tab=purchase_panel(history_page)
+    purchase_caption(purchase_manage_tab,'Purchase items',18,INK).pack(anchor='w',pady=(0,10))
+    purchase_tree=purchase_table(purchase_manage_tab,{'Date':158,'Supplier':138,'Product':176,
+                                'Quantity':94,'Unit cost':90,'Amount':106,'Paid':106,'Balance':106},6,'extended')
+else:
+    form=ttk.LabelFrame(f,text='Record Supplier Purchase / Stock Inward',padding=10);form.pack(fill='x',padx=8,pady=8)
+    supplier=entry(form,'Supplier name',0);purchase_product=ttk.Combobox(form,state='readonly',width=32);ttk.Label(form,text='Product').grid(row=0,column=2);purchase_product.grid(row=0,column=3,padx=5)
+    purchase_qty=entry(form,'Quantity',1);purchase_cost=entry(form,'Unit cost',1,1)
+    purchase_paid=entry(form,'Paid now (₹)',2)
+    purchase_method=ChoiceBox(form,locale,state='readonly',values=purchase_methods,width=18)
+    ttk.Label(form,text='Payment method').grid(row=2,column=2);purchase_method.grid(row=2,column=3,padx=5)
+    v74_frame=ttk.LabelFrame(f,text='Multi-Product Purchase / Grouped History',padding=8)
+    v74_frame.pack(fill='x',padx=8,pady=6)
+    v74_group_tree=ttk.Treeview(v74_frame,columns=('Purchase #','Date','Supplier','Items','Total','Initial Paid'),show='headings',height=4,selectmode='browse')
+    for _col,_width in [('Purchase #',90),('Date',155),('Supplier',170),('Items',75),('Total',145),('Initial Paid',145)]:
+        v74_group_tree.heading(_col,text=_col);v74_group_tree.column(_col,width=_width)
+    v74_group_tree.pack(fill='x')
+    purchase_tree=table(f,('Date','Supplier','Product','Quantity','Unit cost','Amount','Paid','Balance'))
+    v74_cart_frame=ttk.Frame(v74_frame);v74_cart_frame.pack(fill='x',pady=5)
+    v74_cart_tree=ttk.Treeview(v74_cart_frame,columns=('Product','Qty','Unit cost','Total'),show='headings',height=3,selectmode='extended')
+    for _col,_w in [('Product',230),('Qty',100),('Unit cost',110),('Total',130)]:
+        v74_cart_tree.heading(_col,text=_col);v74_cart_tree.column(_col,width=_w)
+    v74_cart_tree.pack(side='left',fill='x',expand=True)
+purchase_method.set('Cash')
+
+def purchase_sum(include_entry=False):
+    total=sum(line_amount(q,c) for _,_,q,c in v74_cart)
+    if include_entry and (purchase_quantity.get().strip() or purchase_price.get().strip()):
+        total+=line_amount(num(purchase_quantity.get()),num(purchase_price.get()))
+    return round(total,2)
+
+def pay_purchase_total():
+    try:
+        total=purchase_sum(include_entry=True)
+    except ValueError:
+        return messagebox.showerror('Purchase error','Select product, positive quantity and valid cost',parent=root)
+    purchase_payment.set(f'{total:.2f}')
+    if purchase_method.get()=='Credit':purchase_method.set('Cash')
+
+def show_purchase_totals(*args):
+    # Save also includes a filled-in line, even if Add item hasn't been pressed.
+    try:total=purchase_sum(include_entry=True)
+    except ValueError:total=None
+    try:paid=currency(purchase_payment.get() or 0)
+    except ValueError:paid=None
+    balance=round(total-paid,2) if total is not None and paid is not None else None
+    width=(purchase_summary.winfo_width()-purchase_save.winfo_reqwidth())//2-ui.px(6)
+    for widget,amount,size in ((purchase_total_label,total,26),(purchase_balance_label,balance,23)):
+        label=money(amount) if amount is not None else '—'
+        widget.configure(text=label,font=ui.fit(label,width,size,13))
+    purchase_balance_label.configure(fg=INK if balance is not None and balance>=0 else '#A73420')
+
+if stock_mode:
+    for purchase_var in (purchase_quantity,purchase_price,purchase_payment):
+        purchase_var.trace_add('write',show_purchase_totals)
+    purchase_summary.bind('<Configure>',show_purchase_totals)
 
 def v74_refresh_cart():
     v74_cart_tree.delete(*v74_cart_tree.get_children())
+    if stock_mode:
+        units=dict(con.execute('SELECT id,unit FROM products'))
+        locale.update(purchase_count,f'Items ({len(v74_cart)})')
+        show_purchase_totals()
     for index,(pid,name,qty,cost) in enumerate(v74_cart):
-        v74_cart_tree.insert('', 'end',iid=str(index),values=(name,qty,cost,money(line_amount(qty,cost))))
+        amount=money(line_amount(qty,cost))
+        values=(name,qty,cost,amount)
+        if stock_mode:
+            display_qty=int(qty) if float(qty).is_integer() else qty
+            display_cost=money(cost) if round(cost,2)==cost else str(cost)
+            values=(name,display_qty,units.get(pid,''),display_cost,amount)
+        v74_cart_tree.insert('', 'end',iid=str(index),values=values,tags=('alt',) if index%2 else ())
 
 def v74_add_line():
     try:
-        pid=combo_id(purchase_product.get());qty=num(purchase_qty.get());cost=num(purchase_cost.get())
+        pid=combo_id(purchase_product.get())
+        try:qty=num(purchase_qty.get());cost=num(purchase_cost.get())
+        except ValueError:raise ValueError('Select product, positive quantity and valid cost') from None
         if not pid or qty<=0 or cost<0:raise ValueError('Select product, positive quantity and valid cost')
         line_amount(qty,cost)
-        name=con.execute('SELECT name FROM products WHERE id=?',(pid,)).fetchone()[0]
-        v74_cart.append((pid,name,qty,cost));v74_refresh_cart()
+        product=con.execute('SELECT name FROM products WHERE id=? AND active=1',(pid,)).fetchone()
+        if not product:raise ValueError('Choose a product')
+        v74_cart.append((pid,product[0],qty,cost))
         purchase_qty.delete(0,'end');purchase_cost.delete(0,'end')
-    except (ValueError,TypeError,sqlite3.Error) as exc:messagebox.showerror('Add product',str(exc),parent=root)
+        v74_refresh_cart()
+        if stock_mode:
+            v74_cart_tree.see(str(len(v74_cart)-1))
+            purchase_product.set('')
+            purchase_product.focus_set()
+        return True
+    except (ValueError,TypeError,sqlite3.Error) as exc:
+        messagebox.showerror('Add product',str(exc),parent=root)
+        return False
 
 def v74_remove_line():
+    if stock_mode and not v74_cart_tree.selection():
+        return messagebox.showinfo('Remove item','Select an item to remove.',parent=root)
     for idx in sorted((int(x) for x in v74_cart_tree.selection()),reverse=True):v74_cart.pop(idx)
     v74_refresh_cart()
+
+def save_purchase_form():
+    """A single save path handles both individual and staged multi-line purchases."""
+    if purchase_qty.get().strip() or purchase_cost.get().strip():
+        if not v74_add_line():return
+    v74_save_group()
 
 def v74_save_group():
     try:
         name=supplier.get().strip()
         if not name or not v74_cart:raise ValueError('Enter supplier and add at least one product')
         paid=currency(purchase_paid.get() or '0')
-        total=round(sum(line_amount(q,c) for _,_,q,c in v74_cart),2)
+        total=purchase_sum()
         if paid<0 or paid>total:raise ValueError('Initial payment must be between zero and purchase total')
+        method=purchase_method.get() if paid else 'Credit'
+        if stock_mode and paid and method not in purchase_methods[:-1]:
+            raise ValueError('Choose a payment method for the paid amount.')
         if not messagebox.askyesno('Confirm Purchase',f'Supplier: {name}\nProducts: {len(v74_cart)}\nTotal: {money(total)}\nPaid: {money(paid)}\nSave as ONE grouped purchase?',parent=root):return
         backup=v66_backup()
         timestamp=datetime.now().isoformat(timespec='seconds')
         with con:
-            cur=con.execute('INSERT INTO purchase_groups(supplier,created,note) VALUES(?,?,?)',(name,timestamp,'V74 multi-product purchase'))
+            cur=con.execute('INSERT INTO purchase_groups(supplier,created,note) VALUES(?,?,?)',(name,timestamp,method if stock_mode else 'V74 multi-product purchase'))
             group_id=cur.lastrowid
             # Distribute the single payment without overpaying an individual line.
             remaining=round(paid,2)
             for pid,product_name,qty,cost in v74_cart:
+                if stock_mode and not con.execute(
+                        'SELECT 1 FROM products WHERE id=? AND active=1 AND name=?',(pid,product_name)).fetchone():
+                    raise ValueError('Choose a product')
                 amount=line_amount(qty,cost)
                 line_paid=min(remaining,amount)
                 remaining=round(remaining-line_paid,2)
                 line=con.execute('INSERT INTO purchases(created,supplier,product_id,qty,unit_cost,amount,paid,group_id) VALUES(?,?,?,?,?,?,?,?)',
                     (timestamp,name,pid,qty,cost,amount,line_paid,group_id))
                 post_purchase_stock(line.lastrowid)
-            v66_audit('purchase_group',group_id,'create',None,{'supplier':name,'items':v74_cart,'paid':paid},backup)
-        v74_cart.clear();v74_refresh_cart();purchase_paid.delete(0,'end');refresh_all()
-        messagebox.showinfo('Saved',f'Purchase #{group_id} saved with {len(con.execute("SELECT id FROM purchases WHERE group_id=?",(group_id,)).fetchall())} items. Backup saved.',parent=root)
+            v66_audit('purchase_group',group_id,'create',None,{'supplier':name,'items':v74_cart,'paid':paid,'method':method},backup)
+        count=len(v74_cart)
+        v74_cart.clear();v74_refresh_cart();purchase_paid.delete(0,'end')
+        if stock_mode:
+            supplier.set('')
+            purchase_method.set('Cash')
+        refresh_all()
+        if stock_mode:
+            messagebox.showinfo('Saved',f'Purchase saved; stock increased\nPurchase #: {group_id}\nTotal: {money(total)}',parent=root)
+            supplier.focus_set()
+        else:
+            messagebox.showinfo('Saved',f'Purchase #{group_id} saved with {count} items. Backup saved.',parent=root)
     except (ValueError,TypeError,sqlite3.Error,OSError) as exc:messagebox.showerror('Save purchase',str(exc),parent=root)
 
 def v74_refresh_groups():
     v74_group_tree.delete(*v74_group_tree.get_children())
-    for gid,created,name,count,total,paid in con.execute('''SELECT g.id,g.created,g.supplier,COUNT(p.id),COALESCE(SUM(p.amount),0),COALESCE(SUM(p.paid),0)
+    for gid,created,name,method,count,total,paid in con.execute('''SELECT g.id,g.created,g.supplier,g.note,COUNT(p.id),COALESCE(SUM(p.amount),0),COALESCE(SUM(p.paid),0)
         FROM purchase_groups g JOIN purchases p ON p.group_id=g.id
         GROUP BY g.id ORDER BY g.id DESC LIMIT 300'''):
-        v74_group_tree.insert('', 'end',iid=str(gid),values=(gid,created,name,count,money(total),money(paid)))
+        values=(gid,created,name,count,money(total),money(paid))
+        if stock_mode:
+            values=(gid,created[:16].replace('T',' '),name,count,money(total),money(paid),
+                    locale.text(method) if method in purchase_methods else '—')
+        v74_group_tree.insert('', 'end',iid=str(gid),values=values)
 
 def v74_view_group(event=None):
     selection=v74_group_tree.selection()
@@ -1434,10 +1675,11 @@ def v74_view_group(event=None):
     lines=[f'{name}: {qty:g} x Rs {cost:g} = {money(amount)}' for name,qty,cost,amount in details]
     messagebox.showinfo('Purchase #'+str(gid),'\n'.join(lines),parent=root)
 
-v74_actions=ttk.Frame(v74_frame);v74_actions.pack(fill='x',pady=5)
-ttk.Button(v74_actions,text='ADD PRODUCT TO PURCHASE',command=v74_add_line).pack(side='left',padx=4)
-ttk.Button(v74_actions,text='REMOVE SELECTED ITEM',command=v74_remove_line).pack(side='left',padx=4)
-ttk.Button(v74_actions,text='SAVE ALL AS ONE PURCHASE',command=v74_save_group).pack(side='left',padx=4)
+if not stock_mode:
+    v74_actions=ttk.Frame(v74_frame);v74_actions.pack(fill='x',pady=5)
+    ttk.Button(v74_actions,text='ADD PRODUCT TO PURCHASE',command=v74_add_line).pack(side='left',padx=4)
+    ttk.Button(v74_actions,text='REMOVE SELECTED ITEM',command=v74_remove_line).pack(side='left',padx=4)
+    ttk.Button(v74_actions,text='SAVE ALL AS ONE PURCHASE',command=v74_save_group).pack(side='left',padx=4)
 v74_group_tree.bind('<Double-1>',v74_view_group)
 
 def supplier_purchase_allocations():
@@ -1468,6 +1710,7 @@ def refresh_purchases():
     records=con.execute('SELECT p.id,p.created,p.supplier,pr.name,p.qty,p.unit_cost,p.amount,p.paid FROM purchases p JOIN products pr ON pr.id=p.product_id ORDER BY p.id DESC LIMIT 500').fetchall()
     for purchase_id,created,name,product,qty,cost,total,initial in records:
         paid,balance=allocations.get(purchase_id,(float(initial),round(float(total)-float(initial),2)))
+        if stock_mode:created=created[:16].replace('T',' ')
         purchase_tree.insert('', 'end',iid=str(purchase_id),values=(created,name,product,qty,cost,money(total),money(paid),money(balance)))
 def add_purchase():
     try:
@@ -1482,35 +1725,53 @@ def add_purchase():
         for field in (purchase_qty,purchase_cost,purchase_paid):field.delete(0,'end')
         refresh_all();messagebox.showinfo('Saved','Purchase saved; stock increased')
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Purchase error',str(ex))
-ttk.Button(form,text='Save Purchase / Add Stock',command=add_purchase).grid(row=3,column=0,columnspan=4,pady=8)
+if not stock_mode:
+    ttk.Button(form,text='Save Purchase / Add Stock',command=add_purchase).grid(row=3,column=0,columnspan=4,pady=8)
 
 # Supplier-wise accounts and payments (separate from customer receivables).
-supplier_frame=ttk.LabelFrame(f,text='Supplier Accounts / Outstanding Payments',padding=8)
-supplier_frame.pack(side='bottom',fill='x',padx=8,pady=5)
-supplier_tree=ttk.Treeview(supplier_frame,columns=('Supplier','Purchase Total','Payments','Outstanding'),show='headings',height=4)
-for c in ('Supplier','Purchase Total','Payments','Outstanding'):
-    supplier_tree.heading(c,text=c);supplier_tree.column(c,width=190)
-supplier_tree.pack(fill='x')
-supplier_controls=ttk.Frame(supplier_frame);supplier_controls.pack(fill='x',pady=5)
-ttk.Label(supplier_controls,text='Supplier').pack(side='left')
-supplier_choice=ttk.Combobox(supplier_controls,state='readonly',width=28);supplier_choice.pack(side='left',padx=5)
-ttk.Label(supplier_controls,text='Payment ₹').pack(side='left')
-supplier_payment_amount=ttk.Entry(supplier_controls,width=12);supplier_payment_amount.pack(side='left',padx=5)
-ttk.Label(supplier_controls,text='Mode').pack(side='left')
-supplier_payment_method=ChoiceBox(supplier_controls,locale,state='readonly',values=['Cash','UPI','Bank Transfer','Card'],width=15)
-supplier_payment_method.set('Cash');supplier_payment_method.pack(side='left',padx=5)
-supplier_filter_row=ttk.Frame(supplier_frame)
-supplier_filter_row.pack(fill='x',before=supplier_tree,pady=(0,5))
-ttk.Label(supplier_filter_row,text='Find supplier').pack(side='left',padx=(0,8))
+if stock_mode:
+    supplier_frame=purchase_panel(accounts_page)
+    supplier_filter_row=tk.Frame(supplier_frame,bg=WHITE)
+    supplier_filter_row.pack(fill='x',pady=(0,10))
+    purchase_caption(supplier_filter_row,'Find supplier').pack(side='left',padx=(0,8))
+    supplier_tree=purchase_table(supplier_frame,{'Supplier':230,'Purchase Total':184,
+                                 'Payments':160,'Outstanding':178},5)
+    supplier_controls=tk.Frame(supplier_frame,bg=WHITE)
+    supplier_controls.pack(fill='x',pady=(12,0))
+    supplier_choice=purchase_field('Supplier',ttk.Combobox(supplier_controls,state='readonly',width=14),0,4)
+    supplier_payment_amount=purchase_field('Payment ₹',ttk.Entry(supplier_controls,width=9),1,2)
+    supplier_payment_method=purchase_field('Mode',ChoiceBox(supplier_controls,locale,state='readonly',
+                                           values=purchase_methods[:-1],width=13),2,2)
+else:
+    supplier_frame=ttk.LabelFrame(f,text='Supplier Accounts / Outstanding Payments',padding=8)
+    supplier_frame.pack(side='bottom',fill='x',padx=8,pady=5)
+    supplier_tree=ttk.Treeview(supplier_frame,columns=('Supplier','Purchase Total','Payments','Outstanding'),show='headings',height=4)
+    for c in ('Supplier','Purchase Total','Payments','Outstanding'):
+        supplier_tree.heading(c,text=c);supplier_tree.column(c,width=190)
+    supplier_tree.pack(fill='x')
+    supplier_controls=ttk.Frame(supplier_frame);supplier_controls.pack(fill='x',pady=5)
+    ttk.Label(supplier_controls,text='Supplier').pack(side='left')
+    supplier_choice=ttk.Combobox(supplier_controls,state='readonly',width=28);supplier_choice.pack(side='left',padx=5)
+    ttk.Label(supplier_controls,text='Payment ₹').pack(side='left')
+    supplier_payment_amount=ttk.Entry(supplier_controls,width=12);supplier_payment_amount.pack(side='left',padx=5)
+    ttk.Label(supplier_controls,text='Mode').pack(side='left')
+    supplier_payment_method=ChoiceBox(supplier_controls,locale,state='readonly',values=purchase_methods[:-1],width=15)
+    supplier_payment_method.pack(side='left',padx=5)
+    supplier_filter_row=ttk.Frame(supplier_frame)
+    supplier_filter_row.pack(fill='x',before=supplier_tree,pady=(0,5))
+    ttk.Label(supplier_filter_row,text='Find supplier').pack(side='left',padx=(0,8))
+supplier_payment_method.set('Cash')
 supplier_search_var=tk.StringVar()
 supplier_search_box=ttk.Entry(supplier_filter_row,textvariable=supplier_search_var,width=26)
 supplier_search_box.pack(side='left',padx=3)
 supplier_show_all=tk.BooleanVar(value=False)
 ttk.Checkbutton(supplier_filter_row,text='Show settled accounts',variable=supplier_show_all,command=lambda:refresh_supplier_accounts()).pack(side='left',padx=10)
-ttk.Label(supplier_filter_row,text='Double-click a purchase row to edit',foreground=GREEN).pack(side='right')
+if not stock_mode:
+    ttk.Label(supplier_filter_row,text='Double-click a purchase row to edit',foreground=GREEN).pack(side='right')
 def refresh_supplier_accounts():
     suppliers=rows('SELECT supplier FROM purchases UNION SELECT supplier FROM supplier_payments ORDER BY supplier COLLATE NOCASE')
     supplier_choice['values']=[r[0] for r in suppliers if r[0] and r[0].strip()]
+    if stock_mode:supplier['values']=supplier_choice['values']
     supplier_tree.delete(*supplier_tree.get_children())
     query=supplier_search_var.get().strip().casefold()
     for (name,) in suppliers:
@@ -1538,27 +1799,39 @@ def save_supplier_payment():
         with con:con.execute('INSERT INTO supplier_payments(supplier,created,amount,method) VALUES(?,?,?,?)',(name,datetime.now().isoformat(timespec='seconds'),amount,supplier_payment_method.get()))
         supplier_payment_amount.delete(0,'end');refresh_all();messagebox.showinfo('Saved','Supplier payment recorded; all linked balances refreshed')
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Supplier payment',str(ex))
-ttk.Button(supplier_controls,text='Record Supplier Payment',command=save_supplier_payment).pack(side='left',padx=8)
+if stock_mode:
+    Action(supplier_controls,ui,'Record Supplier Payment',save_supplier_payment,
+           glyph='save',size=14,pad=10).grid(row=1,column=3,padx=5,sticky='ew')
+else:
+    ttk.Button(supplier_controls,text='Record Supplier Payment',command=save_supplier_payment).pack(side='left',padx=8)
 
 
 # V66 Supplier ledger: edits are transactional, backed up and audited.
-# A separate management table preserves stable database IDs; display tables do not.
-management=ttk.LabelFrame(f,text='V66 | EDIT / DELETE PURCHASES & SUPPLIER PAYMENTS',padding=7)
-management.pack(side='bottom',fill='x',padx=8,pady=5)
-management_tabs=ttk.Notebook(management)
-management_tabs.pack(fill='x')
-purchase_manage_tab=ttk.Frame(management_tabs)
-payment_manage_tab=ttk.Frame(management_tabs)
-management_tabs.add(purchase_manage_tab,text='Purchase History / Edit')
-management_tabs.add(payment_manage_tab,text='Supplier Payment History / Edit')
-purchase_manage_tree=ttk.Treeview(purchase_manage_tab,columns=('ID','Date','Supplier','Product','Qty','Cost','Total','Paid'),show='headings',height=5,selectmode='extended')
-for col,w in [('ID',50),('Date',145),('Supplier',150),('Product',175),('Qty',80),('Cost',80),('Total',100),('Paid',100)]:
-    purchase_manage_tree.heading(col,text=col);purchase_manage_tree.column(col,width=w)
-purchase_manage_tree.pack(fill='x')
-payment_manage_tree=ttk.Treeview(payment_manage_tab,columns=('ID','Date','Supplier','Amount','Method','Reference'),show='headings',height=5,selectmode='browse')
-for col,w in [('ID',50),('Date',145),('Supplier',180),('Amount',110),('Method',100),('Reference',170)]:
-    payment_manage_tree.heading(col,text=col);payment_manage_tree.column(col,width=w)
-payment_manage_tree.pack(fill='x')
+# In Stock the same purchase rows support both history and editing via their stable IDs.
+if stock_mode:
+    purchase_manage_tree=purchase_tree
+    payment_manage_tab=purchase_panel(accounts_page)
+    purchase_caption(payment_manage_tab,'Supplier Payment History / Edit',18,INK).pack(anchor='w',pady=(0,10))
+    payment_manage_tree=purchase_table(payment_manage_tab,{'ID':60,'Date':158,'Supplier':190,
+                                      'Amount':116,'Method':135,'Reference':175},5)
+
+else:
+    management=ttk.LabelFrame(f,text='V66 | EDIT / DELETE PURCHASES & SUPPLIER PAYMENTS',padding=7)
+    management.pack(side='bottom',fill='x',padx=8,pady=5)
+    management_tabs=ttk.Notebook(management)
+    management_tabs.pack(fill='x')
+    purchase_manage_tab=ttk.Frame(management_tabs)
+    payment_manage_tab=ttk.Frame(management_tabs)
+    management_tabs.add(purchase_manage_tab,text='Purchase History / Edit')
+    management_tabs.add(payment_manage_tab,text='Supplier Payment History / Edit')
+    purchase_manage_tree=ttk.Treeview(purchase_manage_tab,columns=('ID','Date','Supplier','Product','Qty','Cost','Total','Paid'),show='headings',height=5,selectmode='extended')
+    for col,w in [('ID',50),('Date',145),('Supplier',150),('Product',175),('Qty',80),('Cost',80),('Total',100),('Paid',100)]:
+        purchase_manage_tree.heading(col,text=col);purchase_manage_tree.column(col,width=w)
+    purchase_manage_tree.pack(fill='x')
+    payment_manage_tree=ttk.Treeview(payment_manage_tab,columns=('ID','Date','Supplier','Amount','Method','Reference'),show='headings',height=5,selectmode='browse')
+    for col,w in [('ID',50),('Date',145),('Supplier',180),('Amount',110),('Method',100),('Reference',170)]:
+        payment_manage_tree.heading(col,text=col);payment_manage_tree.column(col,width=w)
+    payment_manage_tree.pack(fill='x')
 
 def v74_merge_selected():
     try:
@@ -1584,16 +1857,19 @@ def v74_merge_selected():
         messagebox.showinfo('Merged',f'Purchase #{gid} created. No stock or payment amounts changed.',parent=root)
     except (ValueError,sqlite3.Error) as exc:messagebox.showerror('Merge Purchases',str(exc),parent=root)
 
-ttk.Button(purchase_manage_tab,text='MERGE SELECTED PURCHASES (SAME SUPPLIER)',command=v74_merge_selected).pack(anchor='w',pady=6)
+if not stock_mode:
+    ttk.Button(purchase_manage_tab,text='MERGE SELECTED PURCHASES (SAME SUPPLIER)',command=v74_merge_selected).pack(anchor='w',pady=6)
 
 def v66_refresh_management():
-    purchase_manage_tree.delete(*purchase_manage_tree.get_children())
-    allocations=supplier_purchase_allocations()
-    for record in con.execute('SELECT p.id,p.created,p.supplier,pr.name,p.qty,p.unit_cost,p.amount,p.paid FROM purchases p JOIN products pr ON pr.id=p.product_id ORDER BY p.id DESC LIMIT 300'):
-        effective_paid=allocations.get(record[0],(float(record[7]),0))[0]
-        purchase_manage_tree.insert('', 'end',iid=str(record[0]),values=(*record[:7],effective_paid))
+    if not stock_mode:
+        purchase_manage_tree.delete(*purchase_manage_tree.get_children())
+        allocations=supplier_purchase_allocations()
+        for record in con.execute('SELECT p.id,p.created,p.supplier,pr.name,p.qty,p.unit_cost,p.amount,p.paid FROM purchases p JOIN products pr ON pr.id=p.product_id ORDER BY p.id DESC LIMIT 300'):
+            effective_paid=allocations.get(record[0],(float(record[7]),0))[0]
+            purchase_manage_tree.insert('', 'end',iid=str(record[0]),values=(*record[:7],effective_paid))
     payment_manage_tree.delete(*payment_manage_tree.get_children())
     for record in con.execute('SELECT id,created,supplier,amount,method,reference FROM supplier_payments ORDER BY id DESC LIMIT 300'):
+        if stock_mode:record=(record[0],record[1][:16].replace('T',' '),record[2],money(record[3]),locale.text(record[4]),record[5])
         payment_manage_tree.insert('', 'end',iid=str(record[0]),values=record)
 
 def v66_backup():
@@ -1680,6 +1956,7 @@ def v66_purchase_action(action):
         backup_path=v66_backup()
         with con:
             check_purchase_snapshot(before)
+            stock=float(con.execute('SELECT stock FROM products WHERE id=?',(product_id,)).fetchone()[0])
             if after:
                 con.execute('UPDATE purchases SET supplier=?,qty=?,unit_cost=?,amount=?,paid=? WHERE id=?',(after[2],after[4],after[5],after[6],after[7],pid))
             else:con.execute('DELETE FROM purchases WHERE id=?',(pid,))
@@ -1747,6 +2024,8 @@ def v67_edit_purchase(purchase_id):
                 backup=v66_backup()
                 with con:
                     check_purchase_snapshot(before)
+                    for product_id in deltas:
+                        stocks[product_id]=float(con.execute('SELECT stock FROM products WHERE id=?',(product_id,)).fetchone()[0])
                     con.execute('UPDATE purchases SET created=?,supplier=?,product_id=?,qty=?,unit_cost=?,amount=?,paid=? WHERE id=?',(*after[1:],purchase_id))
                     revise_purchase_stock(before,after)
                     for product_id,delta in deltas.items():
@@ -1804,17 +2083,33 @@ def v66_payment_action(action):
         messagebox.showinfo('Saved','Supplier payment '+action+' completed.',parent=root)
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Supplier payment '+action,str(ex),parent=root)
 
-purchase_buttons=ttk.Frame(purchase_manage_tab);purchase_buttons.pack(fill='x',pady=4)
-ttk.Button(purchase_buttons,text='EDIT / UPDATE SELECTED PURCHASE',command=lambda:v66_purchase_action('edit')).pack(side='left',padx=4)
-ttk.Button(purchase_buttons,text='DELETE SELECTED PURCHASE',command=lambda:v66_purchase_action('delete')).pack(side='left',padx=4)
-ttk.Button(purchase_buttons,text='RESET SELECTION',command=lambda:purchase_manage_tree.selection_remove(purchase_manage_tree.selection())).pack(side='left',padx=4)
-payment_buttons=ttk.Frame(payment_manage_tab);payment_buttons.pack(fill='x',pady=4)
-ttk.Button(payment_buttons,text='EDIT / UPDATE PAYMENT',command=lambda:v66_payment_action('edit')).pack(side='left',padx=4)
-ttk.Button(payment_buttons,text='DELETE SELECTED PAYMENT',command=lambda:v66_payment_action('delete')).pack(side='left',padx=4)
-ttk.Button(payment_buttons,text='RESET SELECTION',command=lambda:payment_manage_tree.selection_remove(payment_manage_tree.selection())).pack(side='left',padx=4)
-ttk.Button(payment_buttons,text='REFRESH HISTORY',command=v66_refresh_management).pack(side='left',padx=4)
+if stock_mode:
+    def purchase_commands(parent,commands):
+        group=tk.Frame(parent,bg=WHITE)
+        group.pack(fill='x',pady=(10,0))
+        for label,fn,kind in commands:
+            Action(group,ui,label,fn,kind=kind,pad=10,height=35,size=14).pack(side='left',padx=4)
+    purchase_commands(purchase_manage_tab,[
+        ('Edit purchase',lambda:v66_purchase_action('edit'),'soft'),
+        ('Merge Purchases',v74_merge_selected,'line'),
+        ('Delete purchase',lambda:v66_purchase_action('delete'),'danger'),
+        ('RESET SELECTION',lambda:purchase_tree.selection_remove(purchase_tree.selection()),'line')])
+    purchase_commands(payment_manage_tab,[
+        ('Edit supplier payment',lambda:v66_payment_action('edit'),'soft'),
+        ('Delete payment',lambda:v66_payment_action('delete'),'danger'),
+        ('RESET SELECTION',lambda:payment_manage_tree.selection_remove(payment_manage_tree.selection()),'line'),
+        ('REFRESH HISTORY',v66_refresh_management,'line')])
+else:
+    purchase_buttons=ttk.Frame(purchase_manage_tab);purchase_buttons.pack(fill='x',pady=4)
+    ttk.Button(purchase_buttons,text='EDIT / UPDATE SELECTED PURCHASE',command=lambda:v66_purchase_action('edit')).pack(side='left',padx=4)
+    ttk.Button(purchase_buttons,text='DELETE SELECTED PURCHASE',command=lambda:v66_purchase_action('delete')).pack(side='left',padx=4)
+    ttk.Button(purchase_buttons,text='RESET SELECTION',command=lambda:purchase_manage_tree.selection_remove(purchase_manage_tree.selection())).pack(side='left',padx=4)
+    payment_buttons=ttk.Frame(payment_manage_tab);payment_buttons.pack(fill='x',pady=4)
+    ttk.Button(payment_buttons,text='EDIT / UPDATE PAYMENT',command=lambda:v66_payment_action('edit')).pack(side='left',padx=4)
+    ttk.Button(payment_buttons,text='DELETE SELECTED PAYMENT',command=lambda:v66_payment_action('delete')).pack(side='left',padx=4)
+    ttk.Button(payment_buttons,text='RESET SELECTION',command=lambda:payment_manage_tree.selection_remove(payment_manage_tree.selection())).pack(side='left',padx=4)
+    ttk.Button(payment_buttons,text='REFRESH HISTORY',command=v66_refresh_management).pack(side='left',padx=4)
 # A reset clears only the selected row/form, never financial history.
-v66_refresh_management()
 
 
 # V26 dedicated packing-bag stock, purchases, supplier settlement and sales.
@@ -2096,10 +2391,13 @@ stock_day_note.pack(anchor='w',padx=12,pady=4)
 def stock_register_rows(day):
     # Opening and same-day turnover must use the same effective ledger.
     # Posting dates follow original bills, including later restores and edits.
+    # A sale entered on the first day of use can refer to an earlier day.
     result=[]
     for pid,name,unit,initial in rows('''SELECT p.id,p.name,p.unit,b.initial_qty
             FROM products p JOIN stock_register_baseline b ON b.product_id=p.id
-            WHERE substr(b.started,1,10)<=? ORDER BY p.id''',(day,)):
+            WHERE substr(b.started,1,10)<=? OR EXISTS(
+                SELECT 1 FROM stock_register_movements m WHERE m.product_id=p.id AND m.day<=?
+            ) ORDER BY p.id''',(day,day)):
         if name not in dict(PRODUCT_CATALOG) and name!='Packing Bag':continue
         cutoff_id,cutoff_time=stock_cutoff(pid,day)
         if cutoff_time:initial=0
@@ -2116,6 +2414,11 @@ def stock_register_rows(day):
     order={name:i for i,(name,unit) in enumerate(PRODUCT_CATALOG)}
     result.sort(key=lambda r:order.get(r[0],999))
     return result
+
+def valid_stock_date():
+    day=stock_day_date.get().strip()
+    try:return datetime.strptime(day,'%Y-%m-%d').date().isoformat()==day
+    except ValueError:return False
 
 def refresh_daily_stock_register():
     day=stock_day_date.get().strip()
@@ -2154,6 +2457,7 @@ def caption(parent,text,size=14,color=MUTED,bold=True,**kw):
                     padx=0,pady=0,bd=0,anchor='w',**kw)
 
 bill_datetime=tk.StringVar()
+bill_date=tk.StringVar()
 customer_search=tk.StringVar()
 available_stock=tk.StringVar()
 bill_customer_panel=Panel(f,ui,padx=16,pady=11)
@@ -2166,8 +2470,10 @@ bill_customer=ttk.Combobox(customer_fields,state='readonly',width=13)
 bill_customer.grid(row=1,column=0,sticky='ew')
 bill_search=ttk.Entry(customer_fields,textvariable=customer_search,width=10)
 bill_search.grid(row=1,column=1,sticky='ew',padx=14)
-Action(customer_fields,ui,'Account payment',lambda:quick_customer_payment(),kind='soft',
-       glyph='Customer Ledger',size=14).grid(row=1,column=2,sticky='ew')
+account_action=Action(customer_fields,ui,'Account payment',lambda:quick_customer_payment(),kind='soft',
+                      glyph='Customer Ledger',size=14)
+date_caption=caption(customer_fields,'Bill date')
+bill_calendar=BillDatePicker(customer_fields,ui,bill_date)
 
 bill_entry=Panel(f,ui,padx=14,pady=12)
 top=bill_entry.body
@@ -2283,8 +2589,20 @@ paid_text=tk.StringVar(value='0')
 bill_paid=ttk.Entry(payment_box,width=9,textvariable=paid_text)
 bill_paid.grid(row=1,column=1,padx=(7,0),sticky='ew')
 def cart_total():return round(sum(x['total'] for x in cart),2)
+def bill_stamp():
+    now=datetime.now()
+    return datetime.combine(parse_bill_date(bill_date.get()),now.time()).isoformat(timespec='seconds')
+
+def bill_position(cid,stamp):
+    # Today's invoices include the full live account. Earlier dates must
+    # exclude subsequent deposits, bills and invoice payments.
+    return customer_account_position(cid,stamp if stamp[:10]<datetime.now().date().isoformat() else None)
+
 def settle_bill():
-    _,credit=customer_account_position(combo_id(bill_customer.get()))
+    try:
+        _,credit=bill_position(combo_id(bill_customer.get()),bill_stamp())
+    except ValueError as ex:
+        return messagebox.showerror('Invalid date',str(ex))
     paid_text.set(f'{max(0,cart_total()-credit):.2f}')
     if bill_method.get()=='Credit':bill_method.set('Cash')
 pay_action=Action(checkout,ui,'Pay this bill',settle_bill,kind='soft',height=37)
@@ -2343,6 +2661,14 @@ def layout_bill(event=None):
     def place(w,row,col=0,span=1):
         w.grid(row=row,column=col,columnspan=span,sticky='nsew',padx=(margin,gap) if wide and span==1 else margin,pady=gap)
     place(bill_customer_panel,0,span=2)
+    if wide:
+        date_caption.grid(row=0,column=2,columnspan=1,sticky='w',pady=(0,5))
+        bill_calendar.grid(row=1,column=2,columnspan=1,sticky='w')
+        account_action.grid(row=1,column=3,sticky='e',padx=(px(12),0))
+    else:
+        date_caption.grid(row=2,column=0,columnspan=2,sticky='w',pady=(px(9),px(4)))
+        bill_calendar.grid(row=3,column=0,columnspan=2,sticky='w')
+        account_action.grid(row=3,column=1,sticky='e',padx=14)
     place(bill_entry,1)
     place(bill_items,2)
     place(last_actions,4,span=2)
@@ -2394,7 +2720,13 @@ ui.listen(layout_bill)
 
 def refresh_account_preview(*_):
     cid=combo_id(bill_customer.get())
-    due,credit=customer_account_position(cid)
+    try:
+        due,credit=bill_position(cid,bill_stamp())
+    except ValueError:
+        for _,amount in balance_rows:locale.update(amount,'—')
+        locale.update(balance_rows[2][0],'Invalid date')
+        account_preview.set('Invalid date')
+        return
     current=cart_total()
     balance_rows[0][1].configure(text=money(due))
     balance_rows[1][1].configure(text=money(credit))
@@ -2418,6 +2750,7 @@ def refresh_account_preview(*_):
     size_checkout()
 
 paid_text.trace_add('write',refresh_account_preview)
+bill_date.trace_add('write',refresh_account_preview)
 bill_customer.bind('<<ComboboxSelected>>',refresh_account_preview)
 def render_cart():
     fill(cart_tree,[(x['name'],str(x['qty']).removesuffix('.0'),money(x['rate']),
@@ -2473,13 +2806,16 @@ def clear_cart():
     global active_draft
     active=_active_cart_editor.get('finish') if '_active_cart_editor' in globals() else None
     if active:active(save=False)
-    if not cart:return messagebox.showinfo('Clear bill','The bill has no items.')
+    if not cart:
+        bill_calendar.today()
+        return messagebox.showinfo('Clear bill','The bill has no items.')
     if not messagebox.askyesno('Clear all bill items',
         f'Remove all {len(cart)} items from the current unsaved bill?\n\n'
         'Existing saved invoices and stock will not be changed.',icon='warning'):
         return
     cart.clear()
     active_draft=None
+    bill_calendar.today()
     paid_text.set('0')
     render_cart()
 
@@ -2530,6 +2866,8 @@ def create_invoice(open_output=True):
         active=_active_cart_editor.get('finish')
         if active and not active():return
         if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
+        bill_calendar.rollover()
+        created=bill_stamp()
         cid=combo_id(bill_customer.get())
         paid=currency(paid_text.get() or '0')
         method=bill_method.get()
@@ -2539,10 +2877,16 @@ def create_invoice(open_output=True):
             # Reserve the writer before checking available stock and account balances.
             con.execute('BEGIN IMMEDIATE')
             validate_cart(cart)
+            today=datetime.now().date().isoformat()
+            if created[:10]<today:
+                for product_id in {item['pid'] for item in cart}:
+                    _,cutoff=stock_cutoff(product_id,today)
+                    if created[:10]<cutoff[:10]:
+                        raise ValueError('Bill date precedes the latest stock reset. Choose a date on or after the reset.')
             if cid and not con.execute('SELECT 1 FROM customers WHERE id=?',(cid,)).fetchone():
                 raise ValueError('Reselect the customer before billing.')
             total=cart_total()
-            opening_due,opening_advance=customer_account_position(cid)
+            opening_due,opening_advance=bill_position(cid,created)
             if not cid and paid!=total:
                 raise ValueError('Walk-in bills require exact payment. Select a customer for credit or an advance.')
             invoice_paid=min(paid,total)
@@ -2551,11 +2895,9 @@ def create_invoice(open_output=True):
                 raise ValueError('GSTIN is blank. Check shop settings and product GST rates before billing.')
             subtotal=round(sum(line_amount(x['qty'],x['rate']) for x in cart),2)
             tax_total=round(total-subtotal,2)
-            now=datetime.now()
-            created=now.isoformat(timespec='seconds')
             seq=con.execute('SELECT last_number+1 FROM invoice_sequence WHERE id=1').fetchone()[0]
             con.execute('UPDATE invoice_sequence SET last_number=? WHERE id=1',(seq,))
-            invnum=f'ASCT/{now:%Y%m%d}/{seq:05d}'
+            invnum=f"ASCT/{created[:10].replace('-','')}/{seq:05d}"
             iid=con.execute('''SELECT MAX(?,1+COALESCE((SELECT MAX(id) FROM invoices),0),
                 1+COALESCE((SELECT MAX(invoice_id) FROM deleted_invoices),0))''',(seq,)).fetchone()[0]
             con.execute('''INSERT INTO invoices(id,number,customer_id,created,subtotal,tax_total,total,
@@ -2565,6 +2907,8 @@ def create_invoice(open_output=True):
                 item=con.execute('''INSERT INTO invoice_items(invoice_id,product_id,description,qty,rate,
                     tax_rate,line_total) VALUES(?,?,?,?,?,?,?)''',
                     (iid,x['pid'],x['name'],x['qty'],x['rate'],x['tax'],x['total']))
+                # Capture unit cost in the sale transaction before a subsequent purchase can change it.
+                con.execute('INSERT INTO sale_costs SELECT ?,cost FROM products WHERE id=?',(item.lastrowid,x['pid']))
                 post_sale_stock(item.lastrowid,x['pid'],x['qty'],created)
             if invoice_paid>0:
                 con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',
@@ -2587,6 +2931,7 @@ def create_invoice(open_output=True):
             except (OSError,ValueError,AttributeError):
                 messagebox.showwarning('Bill saved','The draft could not be cleared. Do not enter this bill twice.')
         active_draft=None
+        bill_calendar.today()
         paid_text.set('0')
         bill_method.set('Cash')
         bill_customer.set('Walk-in')
@@ -3138,6 +3483,7 @@ def recycle_invoice(iid):
     variants=[suffix for suffix in PDF_SUFFIXES if suffix!=billing_options.suffix and
               original.with_name(safe_folder(inv[1])+suffix+'.pdf').is_file()]
     data={'invoice':inv,'items':items,'payments':payments,'linked_advances':linked_advances,'pdf_variants':variants}
+    data['sale_costs']=dict(con.execute('SELECT sc.item_id,sc.unit_cost FROM sale_costs sc JOIN invoice_items ii ON ii.id=sc.item_id WHERE ii.invoice_id=?',(iid,)))
     payload=json.dumps(data,ensure_ascii=False)
     trashed=RECYCLE_PDFS/(f'{iid}_'+original.name)
     now=datetime.now()
@@ -3185,6 +3531,8 @@ def restore_invoice(iid):
         con.execute('INSERT INTO invoices VALUES('+','.join('?'*len(inv))+')',inv)
         for item in data['items']:
             item_id=restore_child('invoice_items',item)
+            cost=data.get('sale_costs',{}).get(str(item[0]))
+            if cost is not None:con.execute('INSERT INTO sale_costs VALUES(?,?)',(item_id,cost))
             if item[2] is not None:
                 # Check and deduct per line atomically, including repeated products.
                 post_sale_stock(item_id,item[2],item[4],inv[3])
@@ -3448,7 +3796,8 @@ def edit_stock_cell(event):
             if not messagebox.askyesno('Confirm change',f'{name}\n{field}: {old:g} -> {new:g}\n\nSave change?',parent=dialog):return
             automatic_backup(force=True)
             with con:
-                con.execute(f'UPDATE products SET {field}=? WHERE id=?',(new,pid))
+                if not con.execute(f'UPDATE products SET {field}=? WHERE id=? AND {field}=?',(new,pid,old)).rowcount:
+                    raise ValueError(stock_conflict)
                 if field=='stock':con.execute('INSERT INTO stock_adjustments(product_id,created,old_stock,new_stock,difference,reason) VALUES(?,?,?,?,?,?)',(pid,datetime.now().isoformat(timespec='seconds'),old,new,round(new-old,4),reason.get().strip()))
                 if field=='rate':con.execute('INSERT INTO daily_rates(product_id,changed,rate) VALUES(?,?,?)',(pid,datetime.now().isoformat(timespec='seconds'),new))
             dialog.destroy();refresh_all()
@@ -3487,10 +3836,12 @@ def save_bill_draft():
         editor=_active_cart_editor.get('finish')
         if editor and not editor():return
         validate_cart(cart)
+        bill_calendar.rollover()
+        day=parse_bill_date(bill_date.get())
         currency(paid_text.get() or '0')
         if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
         if DRAFT_FILE.exists() and not messagebox.askyesno('Replace draft','Replace the saved draft with this bill?'):return
-        payload={'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),
+        payload={'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),'bill_date':day.isoformat(),
                  'paid':bill_paid.get(),'cart':cart,'saved':datetime.now().isoformat(timespec='microseconds')}
         tmp=DRAFT_FILE.with_suffix('.tmp')
         tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -3510,6 +3861,7 @@ def resume_bill_draft():
         if not isinstance(data,dict):raise ValueError('Invalid draft file.')
         draft=data['cart']
         validate_cart(draft)
+        day=parse_bill_date(data.get('bill_date',datetime.now().date().isoformat()))
         cid=data.get('customer_id')
         customer='Walk-in'
         if cid:
@@ -3522,6 +3874,7 @@ def resume_bill_draft():
         editor=_active_cart_editor.get('finish')
         if editor:editor(save=False)
         cart[:]=draft
+        bill_date.set(day.isoformat())
         customer_search.set('')
         bill_customer.set(customer)
         bill_method.set(method)
@@ -3822,6 +4175,11 @@ def v64_report_state(day):
 
 def v61_shutdown():
     global _closing_active
+    if ROLE=='stock':
+        if (v74_cart or purchase_qty.get().strip() or purchase_cost.get().strip() or purchase_paid.get().strip()) and not messagebox.askyesno(
+                'Unsaved purchase','Close without saving this purchase?',parent=root,default='no'):return
+        root.destroy()
+        return
     if _closing_active:return
     if cart:
         choice=messagebox.askyesnocancel('Unsaved bill','Save the current bill as a draft before closing?')
@@ -3858,11 +4216,13 @@ def v61_reminder():
             messagebox.showwarning('11:30 PM IST closing reminder',
                 'Today’s owner report is still pending.\nOpen Reports & Backup to prepare it.')
     root.after(60000,v61_reminder)
-root.after(1000,v61_reminder)
+if ROLE!='stock':root.after(1000,v61_reminder)
 
 # Global shortcut: Ctrl+S saves only while the New Bill page is active.
 def save_shortcut(event):
-    if nb.tab(nb.select(),'text')=='New Bill':create_invoice()
+    if ROLE=='stock':
+        if nb.tab(nb.select(),'text')=='Purchases':save_purchase_form()
+    elif nb.tab(nb.select(),'text')=='New Bill':create_invoice()
 root.bind('<Control-s>',save_shortcut)
 
 # V81 Rev-1: Owner PIN + verified pre-reset backup + explicit confirmation.
@@ -3932,6 +4292,14 @@ def v81_authorize_reset():
     return valid
 
 def v81_reset_business_data():
+    # Another live stock window could otherwise refer to product IDs from before the reset.
+    other=LocalLock(DATA,'stock')
+    if not other.acquire():
+        return messagebox.showwarning('Reset stopped','Close Purchase & Stock before resetting the business.')
+    try:return _reset_business_data()
+    finally:other.release()
+
+def _reset_business_data():
     if not V81_PIN_FILE.exists():
         return messagebox.showerror('Owner PIN required','Set the owner PIN first.')
     if not messagebox.askyesno('Complete business reset',
@@ -3983,32 +4351,109 @@ ttk.Label(v81_security,text='Reset clears business records. Your shop details ar
 ttk.Button(v81_security,text='Set up owner PIN',command=v81_setup_pin).pack(side='left',padx=5,pady=8)
 ttk.Button(v81_security,text='Complete business reset',style='Danger.TButton',command=v81_reset_business_data).pack(side='left',padx=5,pady=8)
 
-purge_expired_recycle()
-refresh_recycle()
+if ROLE!='stock':
+    purge_expired_recycle()
+    refresh_recycle()
+
+# Keep both editors on the same catalogue order and identify products by database ID.
+product_order = "CASE name " + " ".join(f"WHEN '{name}' THEN {i}" for i,(name,unit) in enumerate(PRODUCT_CATALOG,1)) + " ELSE 99 END, name"
+catalog_query=f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}"
+
 def refresh_all():
-    refresh_customers();refresh_opening_table();refresh_products();refresh_stock_history();refresh_profit_loss();refresh_purchases();refresh_supplier_accounts();v66_refresh_management();refresh_bag_management();refresh_history();refresh_reports();refresh_dashboard();refresh_sales_customers();refresh_sales_report();refresh_account_payment_history();refresh_daily_stock_register()
+    if ROLE!='sales':
+        refresh_products()
+        refresh_stock_history()
+        refresh_purchases()
+        refresh_supplier_accounts()
+        v66_refresh_management()
+        refresh_bag_management()
+        if valid_stock_date():refresh_daily_stock_register()
+        refresh_combo(purchase_product,catalog_query)
+        refresh_combo(daily_product,catalog_query)
+    if ROLE=='stock':return
+    if ROLE=='full':
+        refresh_profit_loss()
+        refresh_dashboard()
+    refresh_customers()
+    refresh_opening_table()
+    refresh_history()
+    refresh_reports()
+    refresh_sales_customers()
+    refresh_sales_report()
+    refresh_account_payment_history()
     refresh_combo(cp_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
     refresh_combo(bill_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
     filter_bill_customers()
-    # Order dropdowns by the 14-item catalog; IDs remain unchanged in SQLite.
-    product_order = "CASE name " + " ".join(f"WHEN '{name}' THEN {i}" for i,(name,unit) in enumerate(PRODUCT_CATALOG,1)) + " ELSE 99 END, name"
-    refresh_combo(bill_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
+    refresh_combo(bill_product,catalog_query)
     current=con.execute('SELECT id,rate,unit FROM products WHERE id=?',(combo_id(bill_product.get()),)).fetchone()
     if current!=_rate_snapshot:selected_product()
     else:stock_preview()
-    refresh_combo(purchase_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
-    refresh_combo(daily_product,f"SELECT id,name FROM products WHERE active=1 AND name <> 'Packing Bag' ORDER BY {product_order}")
-ui.scale_tables([page for key,page in tabs.items() if key not in ('Dashboard','New Bill')])
+
+def sync_sales_stock():
+    """Keep the user’s in-progress sale intact when the other app commits."""
+    global _rate_snapshot
+    pid=combo_id(bill_product.get())
+    choices={key:f'{key} | {name}' for key,name in rows(catalog_query)}
+    bill_product.configure(values=list(choices.values()))
+    if pid is not None and pid not in choices:
+        bill_product.set('')
+        _rate_snapshot=None
+    elif pid is not None:
+        if bill_product.get()!=choices[pid]:bill_product.set(choices[pid])
+        product=con.execute('SELECT id,rate,unit FROM products WHERE id=?',(pid,)).fetchone()
+        if product and _rate_snapshot and pid==_rate_snapshot[0] and product!=_rate_snapshot:
+            if bill_rate.get()==str(_rate_snapshot[1]):
+                bill_rate.delete(0,'end')
+                bill_rate.insert(0,str(product[1]))
+            _rate_snapshot=product
+            locale.update(bill_rate_label,f'Rate / {product[2]}')
+    stock_preview()
+
+def sync_stock_quantities():
+    global loaded_stock
+    # Sales only affects quantity. Avoid rebuilding selected rows or discarding an edit.
+    levels=dict(rows('SELECT id,stock FROM products'))
+    for row in product_tree.get_children():
+        pid=product_display_id_map.get(int(product_tree.set(row,'S.No')))
+        if pid in levels:product_tree.set(row,'Stock',round(levels[pid],4))
+    pid=selected_stock_product_id()
+    if loaded_stock and pid==loaded_stock[0] and pid in levels and levels[pid]!=loaded_stock[1]:
+        if p_stock.get()==str(loaded_stock[1]):
+            p_stock.delete(0,'end')
+            p_stock.insert(0,str(levels[pid]))
+            loaded_stock=(pid,levels[pid])
+    if valid_stock_date():refresh_daily_stock_register()
+    if page_title.get()=='Packing Bags':refresh_bag_management()
+
+def sync_linked_apps():
+    global linked_version
+    if con.in_transaction:return
+    version=con.execute('PRAGMA data_version').fetchone()[0]
+    if version==linked_version:return
+    if ROLE=='sales':sync_sales_stock()
+    elif ROLE=='stock':sync_stock_quantities()
+    linked_version=version
+
+def watch_link():
+    try:sync_linked_apps()
+    except sqlite3.Error:pass  # Retry the same version after a transient writer lock.
+    finally:root.after(1300,watch_link)
+
+linked_version=con.execute('PRAGMA data_version').fetchone()[0]
+ui.scale_tables([page for key,page in tabs.items() if key in nav.buttons and key not in ('Dashboard','New Bill','Purchases')])
 refresh_all()
-selected_product()
+if ROLE!='stock':selected_product()
 nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
-root.bind('<F2>',lambda event:nb.select(tab_pages['New Bill']))
+root.bind('<F2>',lambda event:navigate('Purchases' if ROLE=='stock' else 'New Bill'))
 highlight_active_tab()
 refresh_clock()
 ui.listen(locale.apply)
+startup_lock.release()
+if ROLE!='full':root.after(1300,watch_link)
 if __name__ == '__main__':
     try:
         if os.name=='nt':root.state('zoomed')
         root.mainloop()
     finally:
         con.close()
+        role_lock.release()

@@ -1,5 +1,7 @@
 """Windows-native type, scalable controls and navigation for AS Coconut Traders."""
 from functools import lru_cache
+import sys
+from asct_roles import GROUPS
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageTk
@@ -51,6 +53,10 @@ GLYPHS.update({
     'menu': [[3,5,21,5],[3,12,21,12],[3,19,21,19]],
     'folder': [[2,5,9,5,12,8,22,8,22,20,2,20,2,5],[2,11,22,11]],
 })
+
+
+GLYPHS['Purchase history']=GLYPHS['folder']
+GLYPHS['Supplier accounts']=GLYPHS['Customers']
 
 
 @lru_cache(180)
@@ -173,6 +179,9 @@ class Action(tk.Canvas):
                        'line':(WHITE,'#EFF5FF',INK),'danger':('#FFF0EE','#FFE2DC','#A73420'),
                        'link':(bg,'#EBF2FF',BLUE),'nav':(DARK,'#213651','#E4EDF9'),
                        'active':(BLUE,'#306AE1',WHITE),'plain':(bg,'#E4EAF5',INK)}[self.kind]
+        if getattr(self.ui,'role',None)=='stock':
+            if self.kind in ('primary','active'):base,hover='#08785C','#05634B'
+            if self.kind=='soft':base,hover,fg='#DFF6ED','#CCEDE1','#05634B'
         fill=hover if self.over or self.pressed else base
         edge=('#80ABFF' if self.focused else '#C9D5E5' if self.kind=='line' else fill)
         rounded(self,0,0,width,height,fill,px(8),edge)
@@ -257,6 +266,8 @@ class Navigation:
 
     def __init__(self,root,ui,logo_path,select):
         self.root,self.ui=root,ui
+        self.role=getattr(ui,'role','full')
+        self.groups=GROUPS.get(self.role,type(self).groups)
         self.buttons={}
         self.active=None
         self.tip=None
@@ -267,8 +278,11 @@ class Navigation:
         self.frame.pack_propagate(False)
         with Image.open(logo_path) as im:self.source=im.convert('RGBA')
         self.logo_label=tk.Label(self.frame,bg=WHITE,cursor='hand2',bd=0,padx=0,pady=0)
-        self.logo_label.bind('<Button-1>',lambda e:select('Dashboard'))
-        self.foot=tk.Label(self.frame,text='ASCT   /   V82.2',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
+        self.logo_label.bind('<Button-1>',lambda e:select(next(iter(self.buttons))))
+        stock=self.role=='stock'
+        self.role_label=tk.Label(self.frame,text='Purchase & Stock' if stock else 'Sales',
+                                 fg=WHITE,bg='#08785C' if stock else BLUE,font=ui.font(16,'bold'),bd=0)
+        self.foot=tk.Label(self.frame,text='ASCT   /   V82.3',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
         self.menu=tk.Canvas(self.frame,bg=DARK,highlightthickness=0,bd=0)
         self.scroll=ttk.Scrollbar(self.frame,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=self.scroll.set)
@@ -349,18 +363,32 @@ class Navigation:
         logo=self.source.copy()
         logo.thumbnail((width-px(12),px(35 if compact else 66 if low else 78)),Image.Resampling.LANCZOS)
         self.logo=ImageTk.PhotoImage(logo)
-        self.root.iconphoto(True,self.logo)
+        if sys.platform=='win32' and getattr(sys,'frozen',False):
+            try:self.root.iconbitmap(default=sys.executable)
+            except tk.TclError:self.root.iconphoto(True,self.logo)
+        else:self.root.iconphoto(True,self.logo)
         self.logo_label.configure(image=self.logo)
         self.logo_label.pack(fill='x',ipady=px(8 if not compact else 12))
+        if self.role in GROUPS:
+            if compact:
+                self.role_label._skip_locale=True
+                self.role_label.config(image=icon('Purchases' if self.role=='stock' else 'New Bill',WHITE,px(22)),compound='none')
+            else:
+                self.role_label._skip_locale=False
+                self.role_label.configure(image='')
+                ui.locale.caption(self.role_label)
+            self.role_label.pack(fill='x',ipady=px(7))
         if not low and not compact:self.foot.pack(side='bottom',fill='x',pady=px(7))
         self.menu.pack(fill='both',expand=True,padx=px(9),pady=px(5))
         for idx,(_,names) in enumerate(self.groups):
-            if not compact and not tiny:
+            if not compact and not tiny and (idx or self.role not in GROUPS):
                 self.headings[idx].pack(fill='x',padx=px(12),pady=(px(5 if low else 10),px(3)))
             for name in names:
                 b=self.buttons[name]
-                b.set(text='' if compact else self.titles.get(name,name),h=30 if tiny else 32 if low else 36)
-                b.pack(fill='both',expand=True,pady=px(1))
+                height=30 if tiny else 32 if low else 36
+                if self.role in GROUPS:height+=10
+                b.set(text='' if compact else self.titles.get(name,name),h=height)
+                b.pack(fill='both',expand=self.role not in GROUPS,pady=px(2))
         self.size_menu()
 
     def highlight(self,name):
@@ -384,7 +412,8 @@ class Header(tk.Frame):
         ui.locale.watch(self.today,today)
         self.backup=Action(self,ui,'Back up',backup,glyph='backup',kind='line')
         self.primary=Action(self,ui,'New bill   F2',new_bill,glyph='plus')
-        self.language=Action(self,ui,'தமிழ் / EN',ui.locale.choose,kind='soft',size=14,pad=10)
+        self.stock=getattr(ui,'role',None)=='stock'
+        self.language=Action(self,ui,'தமிழ் / EN',ui.locale.switch_language if self.stock else ui.locale.choose,kind='soft',size=14,pad=10)
         self.zoom_frame=tk.Frame(self,bg=WHITE)
         self.decrease=Action(self.zoom_frame,ui,'',lambda:ui.step(-1),glyph='minus',kind='plain',pad=6,height=34)
         self.zoom=Action(self.zoom_frame,ui,'100%',lambda:ui.step(0),kind='plain',size=14,pad=4,height=34)
@@ -424,11 +453,16 @@ class Header(tk.Frame):
         else:self.today.pack_forget()
         compact=w<940
         opt=ui.locale.options
-        self.language.set(text=('தமிழ் / EN' if w>=715 else 'தமிழ்')+'  ·  '+opt.paper)
+        self.language.set(text='தமிழ் / EN' if self.stock else ('தமிழ் / EN' if w>=715 else 'தமிழ்')+'  ·  '+opt.paper)
         self.backup.set(text='' if compact else 'Back up')
         billing=self.title.get()=='New Bill'
-        self.primary.set(text=('Save' if compact else 'Save bill   Ctrl+S') if billing else
-                         ('New bill' if compact else 'New bill   F2'),glyph='save' if billing else 'plus')
+        if self.stock:
+            catalog=self.title.get()=='Purchases'
+            self.primary.set(text=('Stock' if compact else 'Products & stock') if catalog else
+                             ('Purchases' if compact else 'New purchase'),glyph='Products & Stock' if catalog else 'plus')
+        else:
+            self.primary.set(text=('Save' if compact else 'Save bill   Ctrl+S') if billing else
+                             ('New bill' if compact else 'New bill   F2'),glyph='save' if billing else 'plus')
         space=self.winfo_width()-ui.px(135)-sum(item.winfo_reqwidth() for item in
                    [self.primary,self.backup,self.language,self.zoom_frame,self.today] if item.winfo_manager())
         title=ui.locale.text(self.title.get())

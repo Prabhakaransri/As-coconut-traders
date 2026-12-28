@@ -1,4 +1,4 @@
-name: V82.2 Windows billing app
+name: V82.3 Windows Sales, Stock and Owner Dashboard
 on:
   push:
     branches: [upgrade/v82-premium]
@@ -28,13 +28,13 @@ jobs:
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python RUN_AUTOMATED_TESTS.py
-      - name: Build Windows app with original artwork
-        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --manifest ASCT.manifest --name AS_Coconut_Traders_Billing --icon AS_Coconut_Traders.ico --add-data "AS_Coconut_Traders_Logo.png;." --add-data "AS_Coconut_Traders_Header_Logo.png;." --add-data "Coconut_Banner.png;." --add-data "fonts;fonts" --collect-binaries freetype --collect-all reportlab AS_Coconut_Traders_Billing.py
-      - name: Check embedded DPI settings and launch the packaged EXE
+      - name: Build Windows Sales, Stock and Owner Dashboard
+        run: python -m PyInstaller --noconfirm --clean ASCT.spec
+      - name: Check packaged DPI and launch the three apps together
         run: python tests/windows_smoke.py
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.2-Windows-x64
+          name: AS-Coconut-Traders-V82.3-Windows-x64
           path: dist/AS_Coconut_Traders_Billing/
           if-no-files-found: error
           retention-days: 30
@@ -45,20 +45,22 @@ jobs:
             choco install innosetup -y --no-progress
           }
           & $compiler AS_Coconut_Traders_Setup.iss
-      - name: Install in a temporary directory and launch the installed app
+      - name: Install in a temporary directory and launch all three installed apps
         run: |
-          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.2 test"
-          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.2.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.3 test"
+          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.3.exe"
           $params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $dest + '"'
           $result = Start-Process -FilePath $setup.Path -ArgumentList $params -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer failed with code $($result.ExitCode)" }
-          $source = Get-FileHash "dist\AS_Coconut_Traders_Billing\AS_Coconut_Traders_Billing.exe"
-          $installed = Get-FileHash "$dest\AS_Coconut_Traders_Billing.exe"
-          if ($installed.Hash -ne $source.Hash) { throw "Installed app does not match build" }
+          foreach ($exe in @('ASCT_Sales.exe', 'ASCT_Stock.exe', 'ASCT_Owner.exe')) {
+            $source = Get-FileHash "dist\AS_Coconut_Traders_Billing\$exe"
+            $installed = Get-FileHash "$dest\$exe"
+            if ($installed.Hash -ne $source.Hash) { throw "Installed $exe does not match build" }
+          }
           python tests/windows_smoke.py "$dest"
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.2-Setup
-          path: Installer_Output/AS_Coconut_Traders_Setup_V82.2.exe
+          name: AS-Coconut-Traders-V82.3-Setup
+          path: Installer_Output/AS_Coconut_Traders_Setup_V82.3.exe
           if-no-files-found: error
           retention-days: 30

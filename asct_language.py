@@ -87,6 +87,7 @@ class Localizer:
 
     def walk(self,parent):
         for w in parent.winfo_children():
+            if getattr(w,'_inactive_page',False):continue
             if isinstance(w,ChoiceBox):
                 w.refresh_labels()
             elif isinstance(w,ttk.Treeview):
@@ -113,6 +114,16 @@ class Localizer:
     def apply(self):
         self.images={}
         self.walk(self.root)
+
+    def switch_language(self):
+        opt=self.options
+        try:
+            opt.save('ta' if opt.app_language=='en' else 'en',opt.bill_language,opt.paper)
+        except OSError as error:
+            from tkinter import messagebox
+            messagebox.showerror('Settings',str(error),parent=self.root)
+            return
+        self.ui._apply()
 
     def choose(self):
         """Single bilingual dialog, reachable regardless of current language."""

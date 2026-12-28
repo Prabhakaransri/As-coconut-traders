@@ -782,4 +782,35 @@ def translate(text):
     return text[:i]+out+text[i+len(s):]
 
 
+_WORDS.update({
+    'Purchase & Stock':'கொள்முதல் & இருப்பு',
+    'Purchasing':'கொள்முதல்',
+    'ACCOUNTS':'கணக்குகள்',
+    'Purchase history':'கொள்முதல் பதிவுகள்',
+    'Supplier accounts':'சப்ளையர் கணக்கு',
+    'New purchase':'புதிய கொள்முதல்',
+    'Unsaved purchase':'சேமிக்காத கொள்முதல்',
+    'Close without saving this purchase?':'இந்தக் கொள்முதலைச் சேமிக்காமல் மூடவா?',
+    'Close Purchase & Stock before resetting the business.':'மீட்டமைக்கும்முன் கொள்முதல் & இருப்பு செயலியை மூடவும்.',
+    'Bill date':'பில் தேதி',
+    'Yesterday':'நேற்று',
+    'Today':'இன்று',
+    'Choose date':'தேதியைத் தேர்வுசெய்க',
+    'Use date':'தேதியைப் பயன்படுத்து',
+    'Stock changed':'இருப்பு மாறிவிட்டது',
+    'Stock has changed. Select the product again to see the current stock.':'இருப்பு மாறிவிட்டது. தற்போதைய இருப்பைக் காணப் பொருளை மீண்டும் தேர்வு செய்யவும்.',
+})
+
+_WORDS.update({
+    'Grouped purchases':'கொள்முதல் தொகுப்புகள்',
+    'Purchase items':'கொள்முதல் பொருட்கள்',
+    'Pay in full':'முழுத் தொகை',
+    'Initial payment must be between zero and purchase total':'செலுத்தும் தொகை பூஜ்ஜியத்திலிருந்து மொத்தத் தொகைக்குள் இருக்க வேண்டும்',
+    'Select product, positive quantity and valid cost':'பொருளைத் தேர்ந்தெடுத்து சரியான அளவு, விலையை உள்ளிடுங்கள்',
+    'Select an item to remove.':'நீக்க வேண்டிய பொருளைத் தேர்ந்தெடுங்கள்.',
+    'Choose a payment method for the paid amount.':'செலுத்திய தொகைக்கான முறையைத் தேர்ந்தெடுங்கள்.',
+    'Choose today or an earlier bill date.':'இன்று அல்லது அதற்கு முந்தைய தேதியைத் தேர்வு செய்யவும்.',
+    'Bill date precedes the latest stock reset. Choose a date on or after the reset.':'பில் தேதி கடைசி இருப்பு மீட்டமைப்புக்கு முன்பு உள்ளது. அந்த நாளையோ அதற்குப் பிந்தைய தேதியையோ தேர்வு செய்யவும்.',
+})
+
 _FOLDED = {k.casefold():v for k,v in _WORDS.items()}
