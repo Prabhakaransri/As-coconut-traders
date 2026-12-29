@@ -15,37 +15,6 @@ from asct_overview import OverviewReader
 from asct_ui import Action, Panel, configure, icon, BG, WHITE, INK, MUTED, BLUE, GREEN, EDGE
 
 
-class OwnerLocale(Localizer):
-    tamil = {
-        'Owner dashboard': 'உரிமையாளர் முகப்பு',
-        'Live · View only': 'நேரலை · பார்வைக்கு மட்டும்',
-        'Connecting': 'இணைக்கிறது',
-        'This month': 'இந்த மாதம்',
-        'Stock value now': 'இருப்பு மதிப்பு',
-        'Net profit': 'நிகர லாபம்',
-        'Estimated profit': 'லாப மதிப்பீடு',
-        'Sales details': 'விற்பனை விவரம்',
-        'Find bill': 'பில் தேடு',
-        'View bill': 'பில் பார்',
-        'No bills for this period': 'இந்தக் காலத்தில் பில்கள் இல்லை',
-        'No matching bills': 'பில் கிடைக்கவில்லை',
-        'Value': 'மதிப்பு',
-        'Due': 'பாக்கி',
-        'GST %': 'ஜிஎஸ்டி %',
-        'Open Sales or Purchase & Stock. The dashboard reconnects automatically.':
-            'விற்பனை அல்லது கொள்முதல் செயலியைத் திறக்கவும். தானாக இணையும்.',
-        'Older bills use current costs to estimate profit.':
-            'பழைய பில்களின் லாபம் இன்றைய கொள்முதல் விலையில் கணக்கிடப்படுகிறது.',
-        'Some items have no cost recorded. Estimated profit may be too high.':
-            'சில பொருட்களுக்கு அடக்க விலை இல்லை. லாப மதிப்பீடு அதிகமாக இருக்கலாம்.',
-    }
-
-    def text(self, s):
-        if self.options.app_language == 'ta' and s in self.tamil:
-            return self.tamil[s]
-        return super().text(s)
-
-
 def money(value):
     return f'₹{value:,.2f}'
 
@@ -58,7 +27,7 @@ def short_date(value):
     return '-'.join(reversed(value[:10].split('-')))
 
 
-def table(parent, ui, columns):
+def table(parent, ui, columns, secondary=None):
     """Fit whole amounts, with scrolling when the window cannot fit all fields."""
     box = tk.Frame(parent, bg=WHITE)
     box.pack(expand=True, fill='both')
@@ -66,6 +35,10 @@ def table(parent, ui, columns):
     box.rowconfigure(0, weight=1)
     keys = [name for name, _, _ in columns]
     tree = ttk.Treeview(box, columns=keys, show='headings', selectmode='browse', height=2)
+    face = ui.font(14 if secondary else 15)
+    if secondary:
+        ttk.Style(tree).configure('Home.Treeview',font=face)
+        tree.configure(style='Home.Treeview')
     tree.grid(row=0, column=0, sticky='nsew')
     tree.tag_configure('stripe', background='#F5F8FD')
     for name, width, anchor in columns:
@@ -85,11 +58,19 @@ def table(parent, ui, columns):
         tree.configure(**{axis+'scrollcommand': scroll})
 
     def fit(event=None):
-        widths = tree.min_widths.copy()
-        spare = max(0, tree.winfo_width() - sum(widths))
-        for i, name in enumerate(keys):
-            extra = spare // (len(keys)-i)
-            tree.column(name, width=widths[i]+extra)
+        # Keep totals, outstanding amounts and quantities visible beside the sidebar.
+        # View bill always includes the full payment, even on a narrow monitor.
+        widths = dict(zip(keys, tree.min_widths))
+        available = tree.winfo_width()
+        if secondary and available < sum(widths.values()):
+            del widths[secondary]
+        visible = tuple(widths)
+        if tuple(tree['displaycolumns']) != visible:
+            tree.configure(displaycolumns=visible)
+        spare = max(0, available - sum(widths.values()))
+        for i, name in enumerate(visible):
+            extra = spare // (len(visible)-i)
+            tree.column(name, width=widths[name]+extra)
             spare -= extra
 
     def replace(rows):
@@ -97,7 +78,6 @@ def table(parent, ui, columns):
         scroll = tree.yview()[0]
         tree.delete(*tree.get_children())
         widths = [ui.px(w) for _, w, _ in columns]
-        face = ui.font(15)
         measured = {}
         for n, (key, values) in enumerate(rows):
             for j, word in enumerate(values):
@@ -121,7 +101,7 @@ def table(parent, ui, columns):
 class OwnerDashboard:
     periods = ('Today', 'Yesterday', 'Last 7 days', 'This month', 'All time')
 
-    def __init__(self, data=None):
+    def __init__(self, data=None, *, page=None, ui=None):
         if data is None:
             data = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
         data = Path(data)
@@ -129,33 +109,40 @@ class OwnerDashboard:
         self.reader = OverviewReader(data/'billing.db')
         self.report = None
         self.period = 'Today'
-        enable_native_dpi()
-        root = self.root = tk.Tk()
-        root.title('ASCT Owner  |  V82.3  ·  AS Coconut Traders')
-        ui = self.ui = Display(root, data)
-        ui.role = 'owner'
-        self.locale = ui.locale = OwnerLocale(root, ui, BillingOptions(data, role='owner'))
-        configure(root, ui)
-        root.geometry(f'{min(ui.px(1480),root.winfo_screenwidth()-20)}x{min(ui.px(920),root.winfo_screenheight()-80)}')
-        root.minsize(760, 480)
-        if os.name == 'nt':
-            if getattr(sys, 'frozen', False):
-                try:
-                    root.iconbitmap(default=sys.executable)
-                except tk.TclError:
-                    pass
-            root.state('zoomed')
-        root.protocol('WM_DELETE_WINDOW', self.close)
-        self._viewport()
-        self._header()
+        self.embedded = page is not None
+        if self.embedded:
+            self.root = ui.root
+            self.ui, self.locale = ui, ui.locale
+            self.page = page
+        else:
+            enable_native_dpi()
+            root = self.root = tk.Tk()
+            root.title('ASCT Owner  |  V82.4  ·  AS Coconut Traders')
+            ui = self.ui = Display(root, data)
+            ui.role = 'owner'
+            self.locale = ui.locale = Localizer(root, ui, BillingOptions(data, role='owner'))
+            configure(root, ui)
+            root.geometry(f'{min(ui.px(1480),root.winfo_screenwidth()-20)}x{min(ui.px(920),root.winfo_screenheight()-80)}')
+            root.minsize(760, 480)
+            if os.name == 'nt':
+                if getattr(sys, 'frozen', False):
+                    try:
+                        root.iconbitmap(default=sys.executable)
+                    except tk.TclError:
+                        pass
+                root.state('zoomed')
+            root.protocol('WM_DELETE_WINDOW', self.close)
+            self._viewport()
+            self._header()
         self._filters()
         self._cards()
         self._lists()
         self.layout_state = None
-        self.page.bind('<Configure>', self._layout)
+        self.page.bind('<Configure>', self._layout, add='+')
         ui.listen(self._scale)
-        ui.listen(self.locale.apply)
-        self._watch()
+        if not self.embedded:
+            ui.listen(self.locale.apply)
+            self._watch()
 
     def _viewport(self):
         """Keep every control accessible at high zoom on a small Windows display."""
@@ -286,8 +273,8 @@ class OwnerDashboard:
         self.search.pack(side='right', padx=ui.px(10))
         self._label(top, 'Find bill', 14, MUTED).pack(side='right')
         self.sales = table(self.sales_panel.body, ui, [
-            ('Invoice',170,'w'), ('Date',104,'w'), ('Customer',140,'w'),
-            ('Total',91,'e'), ('Paid',91,'e'), ('Due',87,'e')])
+            ('Invoice',166,'w'), ('Date',92,'w'), ('Customer',135,'w'),
+            ('Total',90,'e'), ('Paid',90,'e'), ('Due',77,'e')], 'Paid' if self.embedded else None)
         self.empty = self._label(self.sales, '', 15, MUTED, 'normal')
         self.empty.configure(bg=WHITE)
         self.query.trace_add('write', lambda *_: self._fill_sales())
@@ -302,13 +289,14 @@ class OwnerDashboard:
         self.to_sales = Action(stock_top, ui, 'Sales details', self._switch_table,
                                kind='line', height=35, size=14, pad=8)
         self.stock = table(self.stock_panel.body, ui, [
-            ('Product',145,'w'), ('Qty',75,'e'), ('Unit',54,'w'), ('Value',90,'e')])
+            ('Product',145,'w'), ('Qty',75,'e'), ('Unit',54,'w'), ('Value',90,'e')], 'Value' if self.embedded else None)
 
     def _scale(self):
         px = self.ui.px
-        self.brand.configure(image=icon('Profit & Loss', WHITE, px(44), '#6330BB', px(9)))
-        self.brand.pack_configure(padx=(px(20), px(11)), pady=px(12))
-        self.zoom.set(text=f'{self.ui.zoom}%')
+        if not self.embedded:
+            self.brand.configure(image=icon('Profit & Loss', WHITE, px(44), '#6330BB', px(9)))
+            self.brand.pack_configure(padx=(px(20), px(11)), pady=px(12))
+            self.zoom.set(text=f'{self.ui.zoom}%')
         for badge, glyph, fg, tile in self.icons:
             badge.configure(image=icon(glyph, fg, px(33), tile, px(7)))
         self.filters.pack_configure(padx=px(18), pady=(px(15), px(8)))
@@ -327,7 +315,7 @@ class OwnerDashboard:
     def _layout(self, event=None):
         px = self.ui.px
         width = self.page.winfo_width()
-        narrow = width < px(1210)
+        narrow = width < px(1100 if self.embedded else 1210)
         compact = width < px(900)
         state = (narrow, compact, self.ui.scale, self.showing_stock)
         if state == self.layout_state:
@@ -343,10 +331,11 @@ class OwnerDashboard:
                 badge.pack_forget()
             elif not badge.winfo_manager():
                 badge.pack(side='left', before=badge.master.pack_slaves()[0], padx=(0, px(8)))
-        if compact:
-            self.status.pack_forget()
-        elif not self.status.winfo_manager():
-            self.status.pack(side='right', padx=px(18))
+        if not self.embedded:
+            if compact:
+                self.status.pack_forget()
+            elif not self.status.winfo_manager():
+                self.status.pack(side='right', padx=px(18))
         self.lists.columnconfigure(0, weight=8, uniform='lists')
         self.lists.columnconfigure(1, weight=0 if narrow else 5, uniform='' if narrow else 'lists')
         if narrow:
@@ -414,8 +403,9 @@ class OwnerDashboard:
     def _render(self):
         ui, locale, report = self.ui, self.locale, self.report
         self._calendar_caption()
-        locale.update(self.status, 'Live · View only' if report else 'Connecting',
-                      foreground=GREEN if report else MUTED)
+        if not self.embedded:
+            locale.update(self.status, 'Live · View only' if report else 'Connecting',
+                          foreground=GREEN if report else MUTED)
         note = ''
         if report is None:
             note = 'Open Sales or Purchase & Stock. The dashboard reconnects automatically.'
@@ -499,9 +489,10 @@ class OwnerDashboard:
         return win
 
     def close(self):
-        self.root.after_cancel(self.timer)
         self.reader.close()
-        self.root.destroy()
+        if not self.embedded:
+            self.root.after_cancel(self.timer)
+            self.root.destroy()
 
 
 if __name__ == '__main__':

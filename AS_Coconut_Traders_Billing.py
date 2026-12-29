@@ -10,7 +10,10 @@ BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 from asct_bill import Bill
 from asct_date import BillDatePicker, parse_bill_date
 from asct_options import BillingOptions
-from asct_roles import LocalLock, launch_role
+from asct_roles import EditorLocks, LocalLock, launch_role
+from asct_owner import OwnerDashboard
+from asct_profit import ProfitReport
+from asct_tamil import translate
 from asct_language import Localizer, Dialogs, ChoiceBox
 import asct_printer
 from asct_dashboard import Dashboard
@@ -18,16 +21,18 @@ from asct_display import Display, enable_native_dpi
 from asct_ui import Navigation, Header, Panel, Action, configure, GREEN, BLUE, BG, INK, MUTED, EDGE, WHITE
 enable_native_dpi()
 ROLE=launch_role(__name__,globals().get('ASCT_ROLE'))
-APP={'sales':'ASCT Sales  |  V82.3','stock':'ASCT Stock  |  Purchase & Stock  |  V82.3',
-     'full':'AS Coconut Traders | Premium Billing V82.3'}[ROLE]
+APP={'all':'ASCT All-in-One  |  V82.4','sales':'ASCT Sales  |  V82.4','stock':'ASCT Stock  |  Purchase & Stock  |  V82.4',
+     'full':'AS Coconut Traders | Premium Billing V82.4'}[ROLE]
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
 billing_options=BillingOptions(DATA,role=ROLE)
 startup_lock=LocalLock(DATA,'startup')
-role_lock=LocalLock(DATA,ROLE)
+role_lock=EditorLocks(DATA,ROLE)
 if ROLE!='full':
     if not role_lock.acquire():
-        messagebox.showinfo(APP,'This app is already open. Select its window on the taskbar.')
+        warning=('Save your work and close Sales and Purchase & Stock before opening All-in-One. If All-in-One is already open, use its taskbar icon.'
+                 if ROLE=='all' else 'This editor or All-in-One is already open. To switch, save your work and close the other window first.')
+        messagebox.showinfo(APP,translate(warning) if billing_options.app_language=='ta' else warning)
         raise SystemExit(0)
     if not startup_lock.acquire(25):
         messagebox.showerror(APP,'Another app is preparing your data. Please reopen this app in a moment.')
@@ -458,8 +463,13 @@ def add_scrollable_page(name):
         available=canvas.winfo_width()
         # Some legacy forms have wide tables. Keep their actions reachable at any DPI.
         natural=content.winfo_reqwidth()
-        if name=='Dashboard':natural=ui.px(575)
+        if name in ('Dashboard','Account overview'):natural=ui.px(575)
+        if name=='Dashboard' and ROLE=='all':
+            natural=ui.px(810)
+            height=max(canvas.winfo_height(),ui.px(480))
+            if int(canvas.itemcget(window,'height'))!=height:canvas.itemconfigure(window,height=height)
         if name in ('New Bill','Purchases'):natural=ui.px(685)
+        if name=='Profit & Loss':natural=ui.px(795)
         width=max(available,natural)
         if width>available:
             xscroll.grid(row=1,column=0,sticky='ew')
@@ -501,6 +511,8 @@ def highlight_active_tab(event=None):
     page_title.set(name)
     if ROLE=='stock':
         header.primary.set(command=lambda:navigate('Products & Stock' if name=='Purchases' else 'Purchases'))
+    elif ROLE=='all' and name=='Purchases':
+        header.primary.set(command=save_purchase_form)
     elif name=='New Bill':
         header.primary.set(command=create_invoice)
         refresh_account_preview()
@@ -510,7 +522,9 @@ def highlight_active_tab(event=None):
         refresh_ledger_customers()
         refresh_ledger()
         refresh_account_payment_history()
-    elif name=='Dashboard':refresh_dashboard()
+    elif name=='Dashboard' and ROLE=='all':home.refresh()
+    elif name in ('Account overview','Dashboard'):refresh_dashboard()
+    elif name=='Profit & Loss':refresh_profit_loss()
     elif name=='Purchase history':refresh_purchases()
     elif name=='Packing Bags':refresh_bag_management()
     elif name=='Supplier accounts':refresh_supplier_accounts();v66_refresh_management()
@@ -529,16 +543,21 @@ def refresh_clock():
         today_text.set(formatted)
         bill_calendar.rollover()
         if ROLE=='full':refresh_dashboard()
+        elif ROLE=='all':
+            if page_title.get()=='Dashboard':home.refresh()
+            if page_title.get()=='Account overview':refresh_dashboard()
     bill_datetime.set(today.strftime('%d %b %Y   %I:%M %p'))
     root.after(30000,refresh_clock)
 
-dashboard=tabs['Dashboard']
+if ROLE=='all':
+    home=OwnerDashboard(DATA,page=tabs['Dashboard'],ui=ui)
+dashboard=tabs['Account overview' if ROLE=='all' else 'Dashboard']
 def dashboard_invoice():
     selected=recent_tree.selection()
     if not selected:return messagebox.showinfo('Open invoice','Select an invoice first.')
     open_old_bill_pdf(int(selected[0]))
 
-if ROLE=='full':
+if ROLE in ('all','full'):
     overview=Dashboard(dashboard,ui,navigate,money,dashboard_invoice,lambda:delete_dashboard_invoice())
     metric_labels=overview.metrics
     recent_tree=overview.recent
@@ -552,7 +571,7 @@ def balance_totals():
     return balances,due,advance
 
 def refresh_dashboard():
-    if ROLE!='full':return
+    if ROLE not in ('all','full'):return
     sales,received=con.execute('SELECT COALESCE(SUM(total),0),COALESCE(SUM(paid),0) FROM invoices').fetchone()
     received+=con.execute('SELECT COALESCE(SUM(amount),0) FROM customer_payments').fetchone()[0]
     balances,due,advance=balance_totals()
@@ -1406,7 +1425,7 @@ ttk.Label(reset_all_frame,
 
 # Purchases
 f=tabs['Purchases']
-stock_mode=ROLE=='stock'
+stock_mode=ROLE in ('stock','all')
 history_page=tabs.get('Purchase history',f)
 accounts_page=tabs.get('Supplier accounts',f)
 purchase_methods=('Cash','UPI','Bank Transfer','Card','Credit')
@@ -3145,49 +3164,13 @@ def customer_account_totals():
        + COALESCE((SELECT amount FROM customer_opening_balances WHERE customer_id=c.id),0) AS balance
        FROM customers c ORDER BY balance DESC, c.name''')
 
-# Private management profitability analysis: estimated COGS at current product cost.
-# Historical unit costs were not stored on invoice items in earlier versions.
+# Private management profitability analysis, using Owner Dashboard totals.
 pl_tab=tabs['Profit & Loss']
-ttk.Label(pl_tab,text='Profit & Loss — INTERNAL MANAGEMENT ONLY',
-          font=ui.font(22,'bold'),foreground=GREEN).pack(anchor='w',padx=15,pady=(12,6))
-ttk.Label(pl_tab,text='Estimated profit uses current product cost; older invoice item costs were not saved. This is NOT audited historical profit.',
-          wraplength=1000).pack(anchor='w',padx=15,pady=5)
-pl_filters=ttk.Frame(pl_tab,padding=8);pl_filters.pack(fill='x')
-ttk.Label(pl_filters,text='From YYYY-MM-DD').pack(side='left')
-pl_from=ttk.Entry(pl_filters,width=13);pl_from.pack(side='left',padx=7)
-ttk.Label(pl_filters,text='To YYYY-MM-DD').pack(side='left')
-pl_to=ttk.Entry(pl_filters,width=13);pl_to.pack(side='left',padx=7)
-pl_summary=ttk.Label(pl_tab,text='',font=ui.font(16,'bold'),justify='left')
-pl_summary.pack(anchor='w',padx=18,pady=12)
-pl_tree=table(pl_tab,('Product','Sales','Estimated Cost','Estimated Gross Profit'))
-def refresh_profit_loss():
-    try:
-        start=pl_from.get().strip();end=pl_to.get().strip()
-        for v in (start,end):
-            if v:datetime.strptime(v,'%Y-%m-%d')
-        if start and end and start>end:raise ValueError('From date must not exceed To date')
-    except ValueError as ex:
-        return messagebox.showerror('Date error',str(ex))
-    conditions=[];params=[]
-    if start:conditions.append('substr(i.created,1,10)>=?');params.append(start)
-    if end:conditions.append('substr(i.created,1,10)<=?');params.append(end)
-    where=(' WHERE '+' AND '.join(conditions)) if conditions else ''
-    data=rows("""SELECT ii.description, SUM(ii.line_total),
-        SUM(ii.qty*COALESCE(p.cost,0))
-        FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
-        LEFT JOIN products p ON p.id=ii.product_id""" + where +
-        ' GROUP BY ii.description ORDER BY SUM(ii.line_total) DESC',tuple(params))
-    fill(pl_tree,[(n,money(s),money(c),money(s-c)) for n,s,c in data])
-    revenue=sum(x[1] for x in data);cogs=sum(x[2] for x in data)
-    ex_conditions=[];ex_params=[]
-    if start:ex_conditions.append('substr(created,1,10)>=?');ex_params.append(start)
-    if end:ex_conditions.append('substr(created,1,10)<=?');ex_params.append(end)
-    ex_where=(' WHERE '+' AND '.join(ex_conditions)) if ex_conditions else ''
-    expenses=con.execute('SELECT COALESCE(SUM(amount),0) FROM expenses'+ex_where,tuple(ex_params)).fetchone()[0]
-    locale.update(pl_summary,f'Sales Revenue: {money(revenue)}     Estimated Cost of Goods Sold: {money(cogs)}\n'
-        f'Estimated Gross Profit: {money(revenue-cogs)}     Recorded Expenses: {money(expenses)}\n'
-        f'Estimated Net Profit / Loss: {money(revenue-cogs-expenses)}')
-ttk.Button(pl_filters,text='View Profit & Loss',command=refresh_profit_loss).pack(side='left',padx=10)
+profit_page=ProfitReport(pl_tab,ui,DB,money,messagebox)
+pl_from,pl_to=profit_page.entries
+pl_summary,pl_tree=profit_page.summary,profit_page.tree
+choose_profit_period=profit_page.choose
+refresh_profit_loss=profit_page.refresh
 
 # Reports
 f=tabs['Reports & Backup'];summary=ttk.Label(f,text='',font=ui.font(17),justify='left');summary.pack(anchor='w',padx=20,pady=16)
@@ -4175,12 +4158,13 @@ def v64_report_state(day):
 
 def v61_shutdown():
     global _closing_active
-    if ROLE=='stock':
+    if _closing_active:return
+    if stock_mode:
         if (v74_cart or purchase_qty.get().strip() or purchase_cost.get().strip() or purchase_paid.get().strip()) and not messagebox.askyesno(
                 'Unsaved purchase','Close without saving this purchase?',parent=root,default='no'):return
-        root.destroy()
-        return
-    if _closing_active:return
+        if ROLE=='stock':
+            root.destroy()
+            return
     if cart:
         choice=messagebox.askyesnocancel('Unsaved bill','Save the current bill as a draft before closing?')
         if choice is None:return
@@ -4218,11 +4202,11 @@ def v61_reminder():
     root.after(60000,v61_reminder)
 if ROLE!='stock':root.after(1000,v61_reminder)
 
-# Global shortcut: Ctrl+S saves only while the New Bill page is active.
+# Save only the current form, never a draft on another page.
 def save_shortcut(event):
-    if ROLE=='stock':
-        if nb.tab(nb.select(),'text')=='Purchases':save_purchase_form()
-    elif nb.tab(nb.select(),'text')=='New Bill':create_invoice()
+    page=nb.tab(nb.select(),'text')
+    if stock_mode and page=='Purchases':save_purchase_form()
+    elif page=='New Bill':create_invoice()
 root.bind('<Control-s>',save_shortcut)
 
 # V81 Rev-1: Owner PIN + verified pre-reset backup + explicit confirmation.
@@ -4293,6 +4277,7 @@ def v81_authorize_reset():
 
 def v81_reset_business_data():
     # Another live stock window could otherwise refer to product IDs from before the reset.
+    if ROLE=='all':return _reset_business_data()  # Both editor locks are held.
     other=LocalLock(DATA,'stock')
     if not other.acquire():
         return messagebox.showwarning('Reset stopped','Close Purchase & Stock before resetting the business.')
@@ -4374,6 +4359,10 @@ def refresh_all():
     if ROLE=='full':
         refresh_profit_loss()
         refresh_dashboard()
+    elif ROLE=='all':
+        if page_title.get()=='Dashboard':home.refresh()
+        elif page_title.get()=='Account overview':refresh_dashboard()
+        elif page_title.get()=='Profit & Loss':refresh_profit_loss()
     refresh_customers()
     refresh_opening_table()
     refresh_history()
@@ -4440,7 +4429,7 @@ def watch_link():
     finally:root.after(1300,watch_link)
 
 linked_version=con.execute('PRAGMA data_version').fetchone()[0]
-ui.scale_tables([page for key,page in tabs.items() if key in nav.buttons and key not in ('Dashboard','New Bill','Purchases')])
+ui.scale_tables([page for key,page in tabs.items() if key in nav.buttons and key not in ('Dashboard','Account overview','New Bill','Purchases','Profit & Loss')])
 refresh_all()
 if ROLE!='stock':selected_product()
 nb.bind('<<NotebookTabChanged>>',highlight_active_tab)
@@ -4449,11 +4438,13 @@ highlight_active_tab()
 refresh_clock()
 ui.listen(locale.apply)
 startup_lock.release()
-if ROLE!='full':root.after(1300,watch_link)
+if ROLE in ('sales','stock'):root.after(1300,watch_link)
+if ROLE=='all':root.bind('<F3>',lambda event:navigate('Purchases'))
 if __name__ == '__main__':
     try:
         if os.name=='nt':root.state('zoomed')
         root.mainloop()
     finally:
+        if ROLE=='all':home.close()
         con.close()
         role_lock.release()

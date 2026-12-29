@@ -1,4 +1,4 @@
-"""Verify all three Windows launchers using a single disposable app directory."""
+"""Verify all four Windows launchers using a single disposable app directory."""
 import ctypes
 from ctypes import wintypes
 import json
@@ -62,8 +62,9 @@ def windows(child):
 def smoke():
     stage = Path(__file__).resolve().parents[1]
     app_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else stage / 'dist/AS_Coconut_Traders_Billing'
-    roles = ('Sales', 'Stock', 'Owner')
-    apps = {role: app_dir / f'ASCT_{role}.exe' for role in roles}
+    separate = ('Sales', 'Stock', 'Owner')
+    apps = {role: app_dir / f'ASCT_{role}.exe' for role in separate}
+    apps['All-in-One'] = app_dir / 'ASCT_AllInOne.exe'
     for exe in apps.values():
         assert exe.is_file(), exe
         check_manifest(exe)
@@ -91,16 +92,16 @@ def smoke():
                     user32.PostMessageW(hwnd, 0x0111, 1, 0)  # OK
                 elif closing in title or translate(closing) in title:
                     user32.PostMessageW(hwnd, 0x0111, 7, 0)  # Exit without sending
-                elif f'ASCT {role}' in title and 'V82.3' in title:
+                elif f'ASCT {role}' in title and 'V82.4' in title:
                     handle = hwnd
                 elif 'Unhandled exception' in title or 'Error' in title or 'பிழை' in title:
                     raise AssertionError(f'{role}: {title}')
             return handle
 
-        try:
-            # Allow a clean first launch to initialise the schema, then keep all
-            # three independent windows running on the same disposable account.
-            children['Sales'] = subprocess.Popen([str(apps['Sales'])], env=env, cwd=temporary)
+        def launch_and_close(roles):
+            # Allow the first editor to initialise the schema before opening other apps.
+            first = roles[0]
+            children[first] = subprocess.Popen([str(apps[first])], env=env, cwd=temporary)
             ready_since = None
             for _ in range(480):
                 time.sleep(.25)
@@ -108,8 +109,8 @@ def smoke():
                 for role, child in children.items():
                     assert child.poll() is None, f'{role} failed during startup ({child.returncode})'
                     handles[role] = inspect(role)
-                if len(children) == 1 and handles.get('Sales') and db.is_file():
-                    for role in ('Stock', 'Owner'):
+                if len(children) < len(roles) and handles.get(first) and db.is_file():
+                    for role in roles[1:]:
                         children[role] = subprocess.Popen([str(apps[role])], env=env, cwd=temporary)
                 if len(handles) == len(roles) and all(handles.values()):
                     if ready_since is None:
@@ -122,7 +123,7 @@ def smoke():
                 else:
                     ready_since = None
             else:
-                raise AssertionError(f'Not all three windows ready: {handles}')
+                raise AssertionError(f'Windows not ready for {roles}: {handles}')
             for role in reversed(roles):
                 assert user32.PostMessageW(handles[role], 0x0010, 0, 0), role  # WM_CLOSE
             for _ in range(240):
@@ -134,6 +135,13 @@ def smoke():
                 time.sleep(.25)
             for role, child in children.items():
                 assert child.poll() == 0, f'{role} did not exit cleanly ({child.returncode})'
+            children.clear()
+
+        try:
+            launch_and_close(separate)
+            # All-in-One holds both editor locks. Verify that the locks were released
+            # on normal exit and that the owner view can run alongside either mode.
+            launch_and_close(('All-in-One', 'Owner'))
             assert list(Path(temporary).rglob('billing.db')) == [db], 'Unexpected billing database location'
             con = sqlite3.connect(db)
             try:
@@ -143,7 +151,7 @@ def smoke():
                 assert con.execute('SELECT COUNT(*) FROM purchases').fetchone()[0] == 0
             finally:
                 con.close()
-            print('PASS three concurrent apps, one database, Tamil/A5 startup, normal exit and database integrity')
+            print('PASS separate apps and All-in-One, one database, Tamil/A5 startup, normal exit and database integrity')
         finally:
             for child in children.values():
                 if child.poll() is None:

@@ -1,4 +1,4 @@
-name: V82.3 Windows Sales, Stock and Owner Dashboard
+name: V82.4 Windows All-in-One, Sales, Stock and Owner Dashboard
 on:
   push:
     branches: [upgrade/v82-premium]
@@ -28,13 +28,13 @@ jobs:
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python RUN_AUTOMATED_TESTS.py
-      - name: Build Windows Sales, Stock and Owner Dashboard
+      - name: Build Windows All-in-One, Sales, Stock and Owner Dashboard
         run: python -m PyInstaller --noconfirm --clean ASCT.spec
-      - name: Check packaged DPI and launch the three apps together
+      - name: Check packaged DPI and switch between separate apps and All-in-One
         run: python tests/windows_smoke.py
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.3-Windows-x64
+          name: AS-Coconut-Traders-V82.4-Windows-x64
           path: dist/AS_Coconut_Traders_Billing/
           if-no-files-found: error
           retention-days: 30
@@ -45,14 +45,14 @@ jobs:
             choco install innosetup -y --no-progress
           }
           & $compiler AS_Coconut_Traders_Setup.iss
-      - name: Install in a temporary directory and launch all three installed apps
+      - name: Install in a temporary directory and launch all four installed apps
         run: |
-          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.3 test"
-          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.3.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.4 test"
+          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.4.exe"
           $params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $dest + '"'
           $result = Start-Process -FilePath $setup.Path -ArgumentList $params -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer failed with code $($result.ExitCode)" }
-          foreach ($exe in @('ASCT_Sales.exe', 'ASCT_Stock.exe', 'ASCT_Owner.exe')) {
+          foreach ($exe in @('ASCT_AllInOne.exe', 'ASCT_Sales.exe', 'ASCT_Stock.exe', 'ASCT_Owner.exe')) {
             $source = Get-FileHash "dist\AS_Coconut_Traders_Billing\$exe"
             $installed = Get-FileHash "$dest\$exe"
             if ($installed.Hash -ne $source.Hash) { throw "Installed $exe does not match build" }
@@ -60,7 +60,7 @@ jobs:
           python tests/windows_smoke.py "$dest"
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.3-Setup
-          path: Installer_Output/AS_Coconut_Traders_Setup_V82.3.exe
+          name: AS-Coconut-Traders-V82.4-Setup
+          path: Installer_Output/AS_Coconut_Traders_Setup_V82.4.exe
           if-no-files-found: error
           retention-days: 30

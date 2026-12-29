@@ -5,6 +5,12 @@ import sys
 import time
 
 GROUPS={
+    'all': (
+        ('Shortcuts',('Dashboard','New Bill','Purchases','Products & Stock','Profit & Loss')),
+        ('Sales & accounts',('Payments & History','Daily & Customer Sales','Customers','Customer Ledger','Account overview')),
+        ('Stock & suppliers',('Purchase history','Supplier accounts','Daily Stock Register','Packing Bags')),
+        ('Management',('Reports & Backup','Recycle Bin','Shop Settings')),
+    ),
     'sales': (
         ('Sales',('New Bill','Payments & History','Daily & Customer Sales')),
         ('ACCOUNTS',('Customers','Customer Ledger')),
@@ -19,10 +25,11 @@ GROUPS={
 
 def launch_role(module_name, override=None):
     if getattr(sys,'frozen',False):
-        return 'stock' if Path(sys.executable).stem.lower()=='asct_stock' else 'sales'
+        return {'asct_stock':'stock','asct_allinone':'all'}.get(Path(sys.executable).stem.lower(),'sales')
     requested=override or os.environ.get('ASCT_ROLE')
     if requested in GROUPS:return requested
     if module_name=='__main__':
+        if '--all' in sys.argv[1:]:return 'all'
         return 'stock' if '--stock' in sys.argv[1:] else 'sales'
     return 'full'  # legacy isolated test harness, never an installed shortcut
 
@@ -57,3 +64,21 @@ class LocalLock:
         if self.file:
             self.file.close()
             self.file=None
+
+
+class EditorLocks:
+    """Take the same two locks in combined mode as in separate editor mode."""
+    def __init__(self,data,role):
+        keys=('sales','stock') if role=='all' else (role,)
+        self.locks=[LocalLock(data,key) for key in keys]
+
+    def acquire(self):
+        for lock in self.locks:
+            if not lock.acquire():
+                self.release()
+                return False
+        return True
+
+    def release(self):
+        for lock in reversed(self.locks):
+            lock.release()

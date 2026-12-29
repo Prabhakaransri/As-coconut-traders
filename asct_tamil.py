@@ -813,4 +813,43 @@ _WORDS.update({
     'Bill date precedes the latest stock reset. Choose a date on or after the reset.':'பில் தேதி கடைசி இருப்பு மீட்டமைப்புக்கு முன்பு உள்ளது. அந்த நாளையோ அதற்குப் பிந்தைய தேதியையோ தேர்வு செய்யவும்.',
 })
 
+_WORDS.update({
+    'Owner dashboard': 'உரிமையாளர் முகப்பு',
+    'Live · View only': 'நேரலை · பார்வைக்கு மட்டும்',
+    'Connecting': 'இணைக்கிறது',
+    'This month': 'இந்த மாதம்',
+    'Stock value now': 'இருப்பு மதிப்பு',
+    'Net profit': 'நிகர லாபம்',
+    'Estimated profit': 'லாப மதிப்பீடு',
+    'Sales details': 'விற்பனை விவரம்',
+    'Find bill': 'பில் தேடு',
+    'No bills for this period': 'இந்தக் காலத்தில் பில்கள் இல்லை',
+    'No matching bills': 'பில் கிடைக்கவில்லை',
+    'Value': 'மதிப்பு',
+    'Due': 'பாக்கி',
+    'GST %': 'ஜிஎஸ்டி %',
+    'Open Sales or Purchase & Stock. The dashboard reconnects automatically.':
+        'விற்பனை அல்லது கொள்முதல் செயலியைத் திறக்கவும். தானாக இணையும்.',
+    'Older bills use current costs to estimate profit.':
+        'பழைய பில்களின் லாபம் இன்றைய கொள்முதல் விலையில் கணக்கிடப்படுகிறது.',
+    'Some items have no cost recorded. Estimated profit may be too high.':
+        'சில பொருட்களுக்கு அடக்க விலை இல்லை. லாப மதிப்பீடு அதிகமாக இருக்கலாம்.',
+})
+_WORDS.update({
+    'All-in-One':'அனைத்தும் ஒன்றில்',
+    'Sales & accounts':'விற்பனை & கணக்கு',
+    'Stock & suppliers':'இருப்பு & சப்ளையர்',
+    'Sales ex GST':'வரி நீக்கிய விற்பனை',
+    'Cost of sales':'அடக்க விலை',
+    'Gross profit':'மொத்த லாபம்',
+    'Profit by product':'பொருள் வாரியாக லாபம்',
+    'Unassigned':'ஒதுக்கப்படாதவை',
+    'Estimated profit uses current costs for older bills.':'பழைய பில்களுக்கு தற்போதைய அடக்க விலையில் லாபம் மதிப்பிடப்பட்டுள்ளது.',
+    'Save purchase   Ctrl+S':'சேமி   Ctrl+S',
+    'Save your work and close Sales and Purchase & Stock before opening All-in-One. If All-in-One is already open, use its taskbar icon.':
+        'பதிவுகளைச் சேமித்து Sales, Purchase & Stock செயலிகளை மூடிவிட்டு All-in-One திறக்கவும். ஏற்கெனவே திறந்திருந்தால் பணிப்பட்டியில் தேர்ந்தெடுக்கவும்.',
+    'This editor or All-in-One is already open. To switch, save your work and close the other window first.':
+        'இந்தச் செயலி அல்லது All-in-One ஏற்கெனவே திறந்துள்ளது. மாறுவதற்கு முன் பதிவுகளைச் சேமித்து அந்தச் சாளரத்தை மூடவும்.',
+})
+
 _FOLDED = {k.casefold():v for k,v in _WORDS.items()}

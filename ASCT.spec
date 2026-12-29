@@ -1,4 +1,4 @@
-"""Build three independent Windows entry points with one runtime directory."""
+"""Build four Windows entry points with one runtime directory."""
 from pathlib import Path
 from PIL import Image, ImageDraw
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
@@ -6,12 +6,16 @@ from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs
 
 def role_icon(role):
     # Simple white pictograms distinguish the desktop shortcuts at small icon sizes.
-    color = {'Sales': '#1957D7', 'Stock': '#08785C', 'Owner': '#6330BB'}[role]
+    color = {'Sales': '#1957D7', 'Stock': '#08785C', 'Owner': '#6330BB', 'AllInOne': '#D95B0E'}[role]
     icon = Image.new('RGBA', (256, 256))
     draw = ImageDraw.Draw(icon)
     draw.rounded_rectangle((6, 6, 249, 249), radius=60, fill=color)
     white = '#FFFFFF'
-    if role == 'Sales':
+    if role == 'AllInOne':
+        for x in (48, 138):
+            for y in (48, 138):
+                draw.rounded_rectangle((x, y, x + 70, y + 70), radius=13, fill=white)
+    elif role == 'Sales':
         draw.polygon([(64, 47), (192, 47), (192, 207), (171, 191), (149, 207),
                       (128, 191), (107, 207), (85, 191), (64, 207)], fill=white)
         for y, width in [(78, 54), (111, 88), (144, 88)]:
@@ -31,7 +35,7 @@ def role_icon(role):
 
 
 billing = 'AS_Coconut_Traders_Billing.py'
-owner = 'asct_owner.py'
+owner = 'launch_owner.py'
 data, binaries, imports = collect_all('reportlab')
 data += [('AS_Coconut_Traders_Logo.png', '.'), ('AS_Coconut_Traders_Header_Logo.png', '.'),
          ('Coconut_Banner.png', '.'), ('fonts', 'fonts')]
@@ -53,5 +57,6 @@ def entry_point(role, source):
 sales = entry_point('Sales', billing)
 stock = entry_point('Stock', billing)
 dashboard = entry_point('Owner', owner)
-bundle = COLLECT(sales, stock, dashboard, analysis.binaries, analysis.datas,
+combined = entry_point('AllInOne', billing)
+bundle = COLLECT(combined, sales, stock, dashboard, analysis.binaries, analysis.datas,
                  name='AS_Coconut_Traders_Billing', upx=False)

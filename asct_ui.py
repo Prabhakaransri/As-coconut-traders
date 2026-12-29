@@ -55,6 +55,9 @@ GLYPHS.update({
 })
 
 
+GLYPHS['Account overview']=GLYPHS['sales']
+GLYPHS['expand']=[[8,5,15,12,8,19]]
+GLYPHS['collapse']=[[5,8,12,15,19,8]]
 GLYPHS['Purchase history']=GLYPHS['folder']
 GLYPHS['Supplier accounts']=GLYPHS['Customers']
 
@@ -178,6 +181,7 @@ class Action(tk.Canvas):
         base,hover,fg={'primary':(BLUE,'#1647AF',WHITE),'soft':('#E9F0FE','#D7E5FF','#154CB3'),
                        'line':(WHITE,'#EFF5FF',INK),'danger':('#FFF0EE','#FFE2DC','#A73420'),
                        'link':(bg,'#EBF2FF',BLUE),'nav':(DARK,'#213651','#E4EDF9'),
+                       'section':('#192F4C','#254364','#D2E4FF'),
                        'active':(BLUE,'#306AE1',WHITE),'plain':(bg,'#E4EAF5',INK)}[self.kind]
         if getattr(self.ui,'role',None)=='stock':
             if self.kind in ('primary','active'):base,hover='#08785C','#05634B'
@@ -270,6 +274,8 @@ class Navigation:
         self.groups=GROUPS.get(self.role,type(self).groups)
         self.buttons={}
         self.active=None
+        self.sections={}
+        self.expanded=1
         self.tip=None
         self.force=None
         self.last=None
@@ -280,16 +286,21 @@ class Navigation:
         self.logo_label=tk.Label(self.frame,bg=WHITE,cursor='hand2',bd=0,padx=0,pady=0)
         self.logo_label.bind('<Button-1>',lambda e:select(next(iter(self.buttons))))
         stock=self.role=='stock'
-        self.role_label=tk.Label(self.frame,text='Purchase & Stock' if stock else 'Sales',
-                                 fg=WHITE,bg='#08785C' if stock else BLUE,font=ui.font(16,'bold'),bd=0)
-        self.foot=tk.Label(self.frame,text='ASCT   /   V82.3',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
+        combined=self.role=='all'
+        self.role_label=tk.Label(self.frame,text='All-in-One' if combined else 'Purchase & Stock' if stock else 'Sales',
+                                 fg=WHITE,bg='#A9440B' if combined else '#08785C' if stock else BLUE,
+                                 font=ui.font(16,'bold'),bd=0)
+        self.foot=tk.Label(self.frame,text='ASCT   /   V82.4',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
         self.menu=tk.Canvas(self.frame,bg=DARK,highlightthickness=0,bd=0)
         self.scroll=ttk.Scrollbar(self.frame,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=self.scroll.set)
         self.inside=tk.Frame(self.menu,bg=DARK)
         self.window=self.menu.create_window((0,0),window=self.inside,anchor='nw')
         self.headings=[]
-        for group,names in self.groups:
+        for idx,(group,names) in enumerate(self.groups):
+            if combined and idx:
+                self.sections[idx]=Action(self.inside,ui,group,lambda n=idx:self.toggle_section(n),
+                    glyph='expand',kind='section',align='left',size=14,pad=10,height=37,background=DARK)
             self.headings.append(tk.Label(self.inside,text=group,fg='#AEC2E0',bg=DARK,
                                           font=ui.font(12,'bold'),anchor='w',padx=0,pady=0))
             for name in names:
@@ -339,6 +350,15 @@ class Navigation:
         if y<top or y+b.winfo_height()>top+height:
             self.menu.yview_moveto(max(0,y-height//2)/max(1,self.inside.winfo_height()))
 
+    def toggle_section(self,idx):
+        self.expanded=None if self.expanded==idx else idx
+        self.last=None
+        self.resize()
+        # Keep the first child in view after opening a group on a small screen.
+        if self.expanded:
+            name=self.groups[idx][1][0]
+            self.root.after_idle(lambda:self.reveal(name))
+
     def toggle(self):
         self.force=not self.compact
         self.resize()
@@ -356,7 +376,7 @@ class Navigation:
         self.last=state
         self.compact=compact
         self.hide_tip()
-        width=px(72 if compact else 224)
+        width=px(72 if compact else 236 if self.role=='all' else 224)
         self.frame.config(width=width)
         for kid in self.frame.winfo_children():kid.pack_forget()
         for kid in self.inside.winfo_children():kid.pack_forget()
@@ -372,7 +392,8 @@ class Navigation:
         if self.role in GROUPS:
             if compact:
                 self.role_label._skip_locale=True
-                self.role_label.config(image=icon('Purchases' if self.role=='stock' else 'New Bill',WHITE,px(22)),compound='none')
+                symbol={'stock':'Purchases','all':'Dashboard','sales':'New Bill'}[self.role]
+                self.role_label.config(image=icon(symbol,WHITE,px(22)),compound='none')
             else:
                 self.role_label._skip_locale=False
                 self.role_label.configure(image='')
@@ -381,20 +402,32 @@ class Navigation:
         if not low and not compact:self.foot.pack(side='bottom',fill='x',pady=px(7))
         self.menu.pack(fill='both',expand=True,padx=px(9),pady=px(5))
         for idx,(_,names) in enumerate(self.groups):
-            if not compact and not tiny and (idx or self.role not in GROUPS):
+            if idx in self.sections and not compact:
+                section=self.sections[idx]
+                section.set(glyph='collapse' if self.expanded==idx else 'expand', h=32 if tiny else 37)
+                section.pack(fill='x',pady=(px(8),px(3)))
+                if self.expanded!=idx:continue
+            elif not compact and not tiny and (idx or self.role not in GROUPS):
                 self.headings[idx].pack(fill='x',padx=px(12),pady=(px(5 if low else 10),px(3)))
             for name in names:
                 b=self.buttons[name]
                 height=30 if tiny else 32 if low else 36
-                if self.role in GROUPS:height+=10
+                if self.role=='all':
+                    if not idx:height+=7
+                    if compact:height=32
+                elif self.role in GROUPS:height+=10
                 b.set(text='' if compact else self.titles.get(name,name),h=height)
-                b.pack(fill='both',expand=self.role not in GROUPS,pady=px(2))
+                b.pack(fill='both',expand=self.role not in GROUPS,pady=px(1 if self.role=='all' else 2))
         self.size_menu()
 
     def highlight(self,name):
         self.hide_tip()
         if self.active:self.buttons[self.active].set(kind='nav')
         self.active=name
+        for idx in self.sections:
+            if name in self.groups[idx][1] and self.expanded!=idx:
+                self.toggle_section(idx)
+                break
         self.buttons[name].set(kind='active')
         self.reveal(name)
 
@@ -456,7 +489,9 @@ class Header(tk.Frame):
         self.language.set(text='தமிழ் / EN' if self.stock else ('தமிழ் / EN' if w>=715 else 'தமிழ்')+'  ·  '+opt.paper)
         self.backup.set(text='' if compact else 'Back up')
         billing=self.title.get()=='New Bill'
-        if self.stock:
+        if getattr(ui,'role',None)=='all' and self.title.get()=='Purchases':
+            self.primary.set(text='Save' if compact else 'Save purchase   Ctrl+S',glyph='save')
+        elif self.stock:
             catalog=self.title.get()=='Purchases'
             self.primary.set(text=('Stock' if compact else 'Products & stock') if catalog else
                              ('Purchases' if compact else 'New purchase'),glyph='Products & Stock' if catalog else 'plus')

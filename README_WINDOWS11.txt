@@ -1,18 +1,24 @@
-AS Coconut Traders | Premium Billing V82.3 | Windows x64
+AS Coconut Traders | Premium Billing V82.4 | Windows x64
 
 Close the old app. Keep a separate backup of the entire folder
 %LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start
 before upgrading. Use the same Windows account as before.
 
-Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.3.exe once.
+Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.4.exe once.
 Keep desktop shortcuts selected. For the portable edition, extract the
-whole portable ZIP. Keep all three EXEs together beside _internal.
+whole portable ZIP. Keep all four EXEs together beside _internal.
 
+ASCT All-in-One (orange)           ASCT_AllInOne.exe
 ASCT Sales (blue)                  ASCT_Sales.exe
 ASCT Purchase & Stock (green)      ASCT_Stock.exe
 ASCT Owner Dashboard (purple)      ASCT_Owner.exe
 
-Open Sales or Purchase & Stock first under the usual Windows account.
+Start with All-in-One. Use F2 for a new bill and F3 for a purchase.
+Ctrl+S saves the current form. Expand the sidebar headings for more tools.
+To compare, save your work and close All-in-One. Open Sales and Purchase
+& Stock together. Close both to return to All-in-One. The same records
+appear in both modes. Record each transaction once. The read-only Owner
+Dashboard works with either layout on the same Windows account.
 The dashboard automatically reads both apps. Use the date filters and
 double-click a sale to check its items. Stock always shows live quantity.
 Profit uses the product cost when a bill is saved. Older bills use
@@ -26,12 +32,12 @@ Use the header minus and plus buttons to adjust text size from 90% to 140%.
 Click the percentage or press Ctrl+0 to reset to 100%.
 Use the menu button to expand the navigation on smaller displays.
 
-In Sales, press F2 for New Bill. Bill date defaults to today.
+In Sales or All-in-One, press F2 for New Bill. Bill date defaults to today.
 For a late bill, select Yesterday or pick a day in the calendar.
 Check the date before saving. The new invoice, receipt and stock movement
 use that date. A saved draft retains its date. A new bill resets to today.
 Review any closing report already sent for the chosen day.
-In Sales, use Ctrl+S to save and open the PDF.
+In New Bill, use Ctrl+S to save and open the PDF.
 Use the language button near the zoom controls to change the app language,
 bill language and portrait paper size. Choose Tamil or English for each.
 Use A6 (105 x 148 mm) or A5 (148 x 210 mm) and click Save.

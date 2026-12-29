@@ -14,7 +14,7 @@ py -3 -m PyInstaller --noconfirm --clean ASCT.spec
 if errorlevel 1 goto failed
 py -3 tests\windows_smoke.py
 if errorlevel 1 goto failed
-echo SUCCESS: dist\AS_Coconut_Traders_Billing\ASCT_Sales.exe, ASCT_Stock.exe, ASCT_Owner.exe
+echo SUCCESS: dist\AS_Coconut_Traders_Billing\ASCT_AllInOne.exe, ASCT_Sales.exe, ASCT_Stock.exe, ASCT_Owner.exe
 pause
 exit /b 0
 :failed
