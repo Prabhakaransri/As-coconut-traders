@@ -1,4 +1,4 @@
-name: V82.4 Windows All-in-One, Sales, Stock and Owner Dashboard
+name: V82.5 Windows All-in-One, Sales, Stock and Owner Dashboard
 on:
   push:
     branches: [upgrade/v82-premium]
@@ -34,7 +34,7 @@ jobs:
         run: python tests/windows_smoke.py
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.4-Windows-x64
+          name: AS-Coconut-Traders-V82.5-Windows-x64
           path: dist/AS_Coconut_Traders_Billing/
           if-no-files-found: error
           retention-days: 30
@@ -47,8 +47,8 @@ jobs:
           & $compiler AS_Coconut_Traders_Setup.iss
       - name: Install in a temporary directory and launch all four installed apps
         run: |
-          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.4 test"
-          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.4.exe"
+          $dest = Join-Path $env:RUNNER_TEMP "ASCT V82.5 test"
+          $setup = Resolve-Path "Installer_Output\AS_Coconut_Traders_Setup_V82.5.exe"
           $params = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR="' + $dest + '"'
           $result = Start-Process -FilePath $setup.Path -ArgumentList $params -Wait -PassThru
           if ($result.ExitCode -ne 0) { throw "Installer failed with code $($result.ExitCode)" }
@@ -60,7 +60,7 @@ jobs:
           python tests/windows_smoke.py "$dest"
       - uses: actions/upload-artifact@v4
         with:
-          name: AS-Coconut-Traders-V82.4-Setup
-          path: Installer_Output/AS_Coconut_Traders_Setup_V82.4.exe
+          name: AS-Coconut-Traders-V82.5-Setup
+          path: Installer_Output/AS_Coconut_Traders_Setup_V82.5.exe
           if-no-files-found: error
           retention-days: 30

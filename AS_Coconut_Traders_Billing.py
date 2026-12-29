@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 BASE_DIR=Path(getattr(sys,'_MEIPASS',None) or Path(__file__).resolve().parent)
 
 from asct_bill import Bill
+from asct_holds import show_held_bills
 from asct_date import BillDatePicker, parse_bill_date
 from asct_options import BillingOptions
 from asct_roles import EditorLocks, LocalLock, launch_role
@@ -21,8 +22,8 @@ from asct_display import Display, enable_native_dpi
 from asct_ui import Navigation, Header, Panel, Action, configure, GREEN, BLUE, BG, INK, MUTED, EDGE, WHITE
 enable_native_dpi()
 ROLE=launch_role(__name__,globals().get('ASCT_ROLE'))
-APP={'all':'ASCT All-in-One  |  V82.4','sales':'ASCT Sales  |  V82.4','stock':'ASCT Stock  |  Purchase & Stock  |  V82.4',
-     'full':'AS Coconut Traders | Premium Billing V82.4'}[ROLE]
+APP={'all':'ASCT All-in-One  |  V82.5','sales':'ASCT Sales  |  V82.5','stock':'ASCT Stock  |  Purchase & Stock  |  V82.5',
+     'full':'AS Coconut Traders | Premium Billing V82.5'}[ROLE]
 DATA=Path(os.environ.get('LOCALAPPDATA',str(Path.home()))) / 'AS_Coconut_Traders_V72_Fresh_Start'
 DATA.mkdir(parents=True,exist_ok=True)
 billing_options=BillingOptions(DATA,role=ROLE)
@@ -66,9 +67,9 @@ def verified_backup(path):
 
 # Preserve a verified pre-upgrade copy, including installations already on V82.
 if DB.stat().st_size and con.execute(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('stock_postings','sale_costs')").fetchone()[0]<2:
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('stock_postings','sale_costs','held_bills')").fetchone()[0]<3:
     try:
-        verified_backup(DATA/'Backups'/f'Before_V82_3_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
+        verified_backup(DATA/'Backups'/f'Before_V82_5_{datetime.now():%Y%m%d_%H%M%S_%f}.db')
     except Exception as exc:
         messagebox.showerror('Upgrade paused',f'Could not back up the existing database.\n{exc}')
         con.close()
@@ -76,6 +77,9 @@ if DB.stat().st_size and con.execute(
 
 con.execute('PRAGMA foreign_keys=ON')
 con.executescript('''
+CREATE TABLE IF NOT EXISTS held_bills(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,saved TEXT NOT NULL,customer_id INTEGER REFERENCES customers(id),
+ day TEXT NOT NULL,total REAL NOT NULL,payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,phone TEXT,address TEXT,gstin TEXT);
 CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,unit TEXT NOT NULL DEFAULT 'Nos',stock REAL NOT NULL DEFAULT 0,cost REAL NOT NULL DEFAULT 0,rate REAL NOT NULL DEFAULT 0,hsn TEXT DEFAULT '',tax REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY,number TEXT UNIQUE NOT NULL,customer_id INTEGER,created TEXT NOT NULL,subtotal REAL NOT NULL,tax_total REAL NOT NULL,total REAL NOT NULL,paid REAL NOT NULL DEFAULT 0,notes TEXT,FOREIGN KEY(customer_id) REFERENCES customers(id));
@@ -953,6 +957,14 @@ def delete_customer():
     opening=con.execute('SELECT 1 FROM customer_opening_balances WHERE customer_id=?',(cid,)).fetchone()
     if linked or payments or archived or opening:
         return messagebox.showwarning('Customer has history',f'Cannot delete {r[0]}. This customer has an opening balance, invoices, payments or recycled bills.\n\nUse Edit Customer to correct the name instead. Historical accounting data is protected.')
+    try:
+        saved=json.loads(DRAFT_FILE.read_text(encoding='utf-8')) if DRAFT_FILE.exists() else {}
+    except (OSError,ValueError):
+        return messagebox.showwarning('Draft error','Invalid draft file.')
+    if ((cart and combo_id(bill_customer.get())==cid)
+            or (isinstance(saved,dict) and saved.get('customer_id')==cid)
+            or con.execute('SELECT 1 FROM held_bills WHERE customer_id=? LIMIT 1',(cid,)).fetchone()):
+        return messagebox.showwarning('Customer has history','An unfinished bill uses this customer. Finish the bill first.')
     if not messagebox.askyesno('Delete customer',f'Delete {r[0]} permanently?'):return
     with con:con.execute('DELETE FROM customers WHERE id=?',(cid,))
     for widget in (c_name,c_phone,c_addr,c_gstin):widget.delete(0,'end')
@@ -2523,8 +2535,12 @@ bill_field(Action(top,ui,'Add bags',lambda:add_bags(),glyph='plus',kind='soft',s
 bill_items=Panel(f,ui,padx=16,pady=12)
 bill_info=tk.Frame(bill_items.body,bg=WHITE)
 bill_info.pack(fill='x',pady=(0,8))
-item_count=caption(bill_info,'Items',18,INK)
+item_count=caption(bill_info,'Items  (0)',18,INK)
 item_count.pack(side='left')
+hold_button=Action(bill_info,ui,'Hold   F6',lambda:hold_current_bill(),kind='soft',size=14,height=34,pad=9)
+hold_button.pack(side='left',padx=(12,6))
+held_button=Action(bill_info,ui,'Held (0)',lambda:open_held_bills(),kind='line',size=14,height=34,pad=9)
+held_button.pack(side='left')
 Action(bill_info,ui,'Clear bill',lambda:clear_cart(),kind='danger',size=14,height=34,pad=10).pack(side='right')
 Action(bill_info,ui,'Remove item',lambda:remove_cart(),kind='soft',size=14,height=34,pad=10).pack(side='right',padx=7)
 cart=[]
@@ -2586,7 +2602,12 @@ def fit_cart(event=None):
     for col,size in zip(cart_cols,sizes):
         cart_tree.column(col,width=size)
 cart_tree.bind('<Configure>',fit_cart)
-caption(bill_items.body,'Double-click a quantity or rate to edit',14,MUTED,False).pack(anchor='w',pady=(8,0))
+cart_footer=tk.Frame(bill_items.body,bg=WHITE)
+cart_footer.pack(fill='x',pady=(6,0))
+preview_button=Action(cart_footer,ui,'Preview   F4',lambda:preview_current_bill(),kind='soft',size=14,height=34,pad=11)
+preview_button.pack(side='right')
+cart_hint=caption(cart_footer,'Double-click quantity or rate to edit',14,MUTED,False)
+cart_hint.pack(side='left')
 
 billing_side=Panel(f,ui,padx=17,pady=15)
 checkout=billing_side.body
@@ -2771,11 +2792,24 @@ def refresh_account_preview(*_):
 paid_text.trace_add('write',refresh_account_preview)
 bill_date.trace_add('write',refresh_account_preview)
 bill_customer.bind('<<ComboboxSelected>>',refresh_account_preview)
+def fit_bill_actions(event=None):
+    # Reserve room for every action when long Tamil captions meet a narrow cart.
+    small=bill_info.winfo_width()<ui.px(680)
+    hold_button.set(text='Hold' if small else 'Hold   F6')
+    locale.update(item_count,f'({len(cart)})' if small else f'Items  ({len(cart)})')
+    if active_hold is not None:
+        locale.update(cart_hint,f'Editing held bill #{active_hold}',fg=BLUE)
+    else:
+        hint='Double-click to edit' if small else 'Double-click quantity or rate to edit'
+        locale.update(cart_hint,hint,fg=MUTED)
+
+bill_info.bind('<Configure>',fit_bill_actions)
+
 def render_cart():
     fill(cart_tree,[(x['name'],str(x['qty']).removesuffix('.0'),money(x['rate']),
                      str(x['tax']).removesuffix('.0'),money(x['total'])) for x in cart])
     fit_cart()
-    locale.update(item_count,f'Items  ({len(cart)})')
+    fit_bill_actions()
     total_lbl.config(text=money(cart_total()))
     refresh_account_preview()
     stock_preview()
@@ -2803,7 +2837,7 @@ def add_bags():
         render_cart()
     except ValueError as ex:messagebox.showerror('Bag charge',str(ex))
 def remove_cart():
-    global active_draft
+    global active_draft,active_hold
     # The Treeview is a view: always remove from the in-memory cart as well.
     active=_active_cart_editor.get('finish') if '_active_cart_editor' in globals() else None
     if active and not active(save=False):return
@@ -2818,11 +2852,11 @@ def remove_cart():
         if 0<=index<len(cart):cart.pop(index)
     if not cart:
         paid_text.set('0')
-        active_draft=None
+        active_draft=active_hold=None
     render_cart()
 
 def clear_cart():
-    global active_draft
+    global active_draft,active_hold
     active=_active_cart_editor.get('finish') if '_active_cart_editor' in globals() else None
     if active:active(save=False)
     if not cart:
@@ -2833,7 +2867,7 @@ def clear_cart():
         'Existing saved invoices and stock will not be changed.',icon='warning'):
         return
     cart.clear()
-    active_draft=None
+    active_draft=active_hold=None
     bill_calendar.today()
     paid_text.set('0')
     render_cart()
@@ -2880,7 +2914,7 @@ def validate_cart(items):
             raise ValueError(f'Insufficient stock for {product[0]}. Available {product[1]:g}.')
 
 def create_invoice(open_output=True):
-    global last_saved_invoice_id,active_draft
+    global last_saved_invoice_id
     try:
         active=_active_cart_editor.get('finish')
         if active and not active():return
@@ -2935,27 +2969,18 @@ def create_invoice(open_output=True):
             if advance>0:
                 con.execute('INSERT INTO customer_payments(customer_id,created,amount,method,reference) VALUES(?,?,?,?,?)',
                             (cid,created,advance,method,'Advance received with '+invnum))
+            # A failed sale must leave the hold retrievable and all balances unchanged.
+            if active_hold is not None:
+                if con.execute('DELETE FROM held_bills WHERE id=?',(active_hold,)).rowcount!=1:
+                    raise ValueError(_missing_hold)
     except (ValueError,sqlite3.Error,KeyError,TypeError,OverflowError) as ex:
         messagebox.showerror('Invoice error',str(ex))
         return None
     # From here the sale is committed. Never ask the cashier to retry the sale.
-    cart.clear()
     try:
         last_saved_invoice_id=iid
+        _new_cart()
         last_bill_text.set('Saved   '+invnum)
-        if active_draft:
-            try:
-                if DRAFT_FILE.exists() and json.loads(DRAFT_FILE.read_text(encoding='utf-8')).get('saved')==active_draft:
-                    DRAFT_FILE.unlink()
-            except (OSError,ValueError,AttributeError):
-                messagebox.showwarning('Bill saved','The draft could not be cleared. Do not enter this bill twice.')
-        active_draft=None
-        bill_calendar.today()
-        paid_text.set('0')
-        bill_method.set('Cash')
-        bill_customer.set('Walk-in')
-        customer_search.set('')
-        render_cart()
         bill_datetime.set(datetime.now().strftime('%d %b %Y   %I:%M %p'))
         refresh_all()
         try:
@@ -2974,8 +2999,14 @@ def create_invoice(open_output=True):
         messagebox.showwarning('Bill saved',f'{invnum} is saved. Do not re-enter this bill.\nRefresh failed: {ex}')
     return iid
 # History and payment
-f=tabs['Payments & History'];bar=ttk.LabelFrame(f,text='Receive an invoice payment',padding=10);bar.pack(fill='x',padx=8,pady=8)
-field_headers(bar,('Unpaid invoice','Amount (₹)','Method'))
+from asct_find import BillFinder
+f=tabs['Payments & History']
+payment_panel=Panel(f,ui,padx=11,pady=11)
+payment_panel.pack(fill='x',padx=8,pady=7)
+bar=payment_panel.body
+for col,payment_caption in enumerate(('Unpaid invoice','Amount (₹)','Method')):
+    tk.Label(bar,text=payment_caption,bg=WHITE,fg=MUTED,font=ui.font(14,'bold')).grid(
+        row=0,column=col,sticky='w',padx=5,pady=(0,4))
 bar.columnconfigure(0,weight=1)
 payment_invoice=ttk.Combobox(bar,state='readonly',width=28)
 payment_amount=ttk.Entry(bar,width=11)
@@ -2984,25 +3015,30 @@ payment_method.set('UPI')
 for col,widget in enumerate((payment_invoice,payment_amount,payment_method)):
     widget.grid(row=1,column=col,padx=5,sticky='ew')
 # Search and invoice recovery controls are positioned above the table so they remain visible.
-history_actions=ttk.Frame(f);history_actions.pack(fill='x',padx=9,pady=5)
-ttk.Label(history_actions,text='Find bill, customer or date',font=ui.font(15,'bold')).pack(side='left',padx=5)
-history_search=tk.StringVar()
-history_search_entry=ttk.Entry(history_actions,textvariable=history_search,width=16)
-history_search_entry.pack(side='left',fill='x',expand=True,padx=5)
-ttk.Button(history_actions,text='Clear',style='Soft.TButton',command=lambda:history_search.set('')).pack(side='left',padx=4)
+history_finder=BillFinder(f,ui,lambda:filter_history())
+history_finder.pack(fill='x',padx=8,pady=3)
+history_search,history_search_entry=history_finder.term,history_finder.entry
+history_day=history_finder.day
+set_history_period=history_finder.set_period
+set_history_status=history_finder.set_status
+clear_history_filters=history_finder.clear
 ttk.Label(f,text='See Customer Ledger for balances after account credits.',
           foreground=MUTED,wraplength=ui.px(720)).pack(anchor='w',padx=13,pady=4)
 history_tools=ttk.Frame(f)
 history_tools.pack(fill='x',padx=9,pady=4)
 history_tree=table(f,('ID','Invoice','Date','Customer','Total','Received','Bill balance','Method'),
-                   (48,167,135,129,100,100,107,91))
-history_tree.configure(selectmode='extended',height=10,
+                   (48,171,135,121,93,93,98,78))
+history_tree.configure(selectmode='extended',height=9,
                        displaycolumns=('Invoice','Date','Customer','Total','Received','Bill balance','Method'))
+history_empty=tk.Label(history_tree,text='No matching bills',bg=WHITE,fg=MUTED,font=ui.font(16,'bold'))
 for col in ('Total','Received','Bill balance'):
     history_tree.heading(col,anchor='e')
     history_tree.column(col,anchor='e')
+for col in ('Invoice','Date','Customer'):
+    history_tree.heading(col,anchor='w')
+history_tree.column('Method',anchor='center')
 ttk.Label(f,text='Double-click a bill to view it. Use Ctrl or Shift to select multiple bills for the 30-day recycle bin.',
-          foreground=MUTED,wraplength=ui.px(730)).pack(anchor='w',padx=13)
+          foreground=MUTED,font=ui.font(13),wraplength=ui.px(730)).pack(anchor='w',padx=13)
 def collectible_invoices():
     # An account payment may already cover part or all of an invoice. Leave
     # historic rows untouched and apply those credits to the oldest bills first.
@@ -3017,14 +3053,16 @@ def collectible_invoices():
             remaining[cid]=round(remaining[cid]-balance,2)
         if balance>0:yield iid,number,name,balance
 
+def filter_history():
+    data=history_finder.results(con,money)
+    fill(history_tree,((a,b,d,c,money(t),money(p),money(bal),n)
+                       for a,b,d,c,t,p,bal,n in data))
+    history_tree.yview_moveto(0)
+    if data:history_empty.place_forget()
+    else:history_empty.place(relx=.5,y=ui.px(90),anchor='center')
+
 def refresh_history():
-    term=history_search.get().strip().casefold()
-    sql="""SELECT i.id,i.number,i.created,COALESCE(c.name,'Walk-in Customer'),
-        i.total,i.paid,ROUND(i.total-i.paid,2),i.notes FROM invoices i
-        LEFT JOIN customers c ON i.customer_id=c.id ORDER BY i.id DESC"""
-    data=rows(sql if term else sql+' LIMIT 1000')
-    fill(history_tree,[(a,b,d[:16].replace('T',' '),c,money(t),money(p),money(bal),n)
-         for a,b,d,c,t,p,bal,n in data if not term or any(term in str(v).casefold() for v in (a,b,c,d.replace('T',' ')))])
+    filter_history()
     old=payment_invoice.get()
     options=[f'{a} | {b} | {c} | Due {bal:.2f}' for a,b,c,bal in collectible_invoices()]
     payment_invoice['values']=options
@@ -3042,8 +3080,22 @@ def receive_payment():
             con.execute('INSERT INTO payments(invoice_id,created,amount,method) VALUES(?,?,?,?)',(iid,datetime.now().isoformat(timespec='seconds'),amount,payment_method.get()))
         payment_amount.delete(0,'end');refresh_all();messagebox.showinfo('Payment saved','Customer balance updated')
     except (ValueError,sqlite3.Error) as ex:messagebox.showerror('Payment error',str(ex))
-ttk.Button(bar,text='Receive payment',command=receive_payment).grid(row=1,column=3,padx=5)
-history_search.trace_add('write',lambda *_:refresh_history())
+Action(bar,ui,'Receive payment',receive_payment).grid(row=1,column=3,padx=5)
+
+def find_history_bill(event=None):
+    navigate('Payments & History')
+    def focus_search():
+        canvas=tab_canvases['Payments & History']
+        canvas.yview_moveto(0)
+        canvas.xview_moveto(0)
+        history_search_entry.focus_set()
+        history_search_entry.selection_range(0,'end')
+    root.after_idle(focus_search)
+    return 'break'
+
+if 'Payments & History' in nav.buttons:
+    root.bind('<Control-f>',find_history_bill,add='+')
+    root.bind('<Control-F>',find_history_bill,add='+')
 
 def selected_history_id():
     sel=history_tree.selection()
@@ -3137,11 +3189,14 @@ def print_old_bill_pdf(iid=None):
     except Exception as ex:messagebox.showerror('Print old bill error',str(ex))
 
 history_tree.bind('<Double-1>',view_old_bill)
-ttk.Button(history_tools,text='View bill',command=view_old_bill).pack(side='left',padx=4)
-ttk.Button(history_tools,text='Open PDF',style='Soft.TButton',command=lambda:open_selected_pdf()).pack(side='left',padx=4)
-ttk.Button(history_tools,text='Recreate PDF',style='Soft.TButton',command=regenerate_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_tools,text='Print again',style='Soft.TButton',command=print_old_bill_pdf).pack(side='left',padx=4)
-ttk.Button(history_tools,text='Recycle selected',style='Danger.TButton',command=lambda:delete_history_invoice()).pack(side='right',padx=4)
+for title,command,kind in (
+        ('View bill',view_old_bill,'primary'),
+        ('Open PDF',lambda:open_selected_pdf(),'line'),
+        ('Recreate PDF',regenerate_old_bill_pdf,'line'),
+        ('Print again',print_old_bill_pdf,'line'),
+        ('Recycle selected',lambda:delete_history_invoice(),'danger')):
+    Action(history_tools,ui,title,command,kind=kind,size=14,pad=10,height=37,
+           background=BG).pack(side='right' if kind=='danger' else 'left',padx=3)
 
 def print_selected():
     sel=history_tree.selection()
@@ -3287,7 +3342,13 @@ def receipt_data(iid):
     # payment row alone does not establish that the customer paid at checkout.
     initial,methods=con.execute("""SELECT COALESCE(SUM(amount),0),GROUP_CONCAT(DISTINCT method)
         FROM payments WHERE invoice_id=? AND created=?""",(iid,created)).fetchone()
-    initial=min(initial,paid)
+    amounts=_receipt_amounts(items,sub,tax,total,due,advance,paid,methods,
+                             initial=min(initial,paid),extra=extra)
+    return dict(number=number,created=created,name=name,phone=phone,address=address,
+                gstin=gstin,walkin=customer_id is None,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
+
+def _receipt_amounts(items,sub,tax,total,due,advance,paid,methods,*,initial,extra):
+    """Use the same totals and signed payment lines on drafts and posted bills."""
     net=round(due+total-advance-paid-extra,2)
     amounts=[]
     if any(item[3] for item in items):
@@ -3300,8 +3361,67 @@ def receipt_data(iid):
         amounts.append((label,-round(initial+extra,2)))
     if paid-initial>0.005:amounts.append(('Later receipts',-round(paid-initial,2)))
     amounts.append(('Available advance' if net<0 else 'Pending to pay',abs(net)))
-    return dict(number=number,created=created,name=name,phone=phone,address=address,
-                gstin=gstin,walkin=customer_id is None,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
+    return amounts
+
+def preview_current_bill():
+    """Read checkout values without reserving an invoice number or creating a PDF."""
+    from io import BytesIO
+    from asct_preview import BillPreview
+    try:
+        editor=_active_cart_editor.get('finish')
+        if editor and not editor():return
+        if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
+        bill_calendar.rollover()
+        created=bill_stamp()
+        cid=combo_id(bill_customer.get())
+        paid=currency(paid_text.get() or '0')
+        method=bill_method.get()
+        if paid and method=='Credit':
+            raise ValueError('Select the payment method for the amount received, or enter zero for credit.')
+        validate_cart(cart)
+        total=cart_total()
+        # Let a cashier check a walk-in order before collecting the balance.
+        if not cid and paid>total:
+            raise ValueError('Walk-in bills require exact payment. Select a customer for credit or an advance.')
+        customer=('Walk-in Customer','','','')
+        if cid:
+            customer=con.execute("""SELECT name,COALESCE(phone,''),COALESCE(address,''),COALESCE(gstin,'')
+                FROM customers WHERE id=?""",(cid,)).fetchone()
+            if not customer:raise ValueError('Reselect the customer before billing.')
+        shop={key:setting(key).strip() for key in ('shop_name','phone','address','website','gstin')}
+        if not shop['gstin'] and any(x['tax']>0 for x in cart):
+            raise ValueError('GSTIN is blank. Check shop settings and product GST rates before billing.')
+        units={}
+        today=datetime.now().date().isoformat()
+        for item in cart:
+            pid=item['pid']
+            if pid in units:continue
+            if created[:10]<today and created[:10]<stock_cutoff(pid,today)[1][:10]:
+                raise ValueError('Bill date precedes the latest stock reset. Choose a date on or after the reset.')
+            unit=con.execute('SELECT unit FROM products WHERE id=?',(pid,)).fetchone()
+            if not unit:raise ValueError('A product has changed or is inactive. Remove it and reselect it.')
+            name=item['name'].strip().lower()
+            fallback='Nos' if 'bag' in name else 'Kg' if 'coconut' in name or 'copra' in name else 'Nos'
+            units[pid]=str(unit[0] or fallback).strip()
+        items=[(x['name'],x['qty'],x['rate'],x['tax'],x['total'],units[x['pid']]) for x in cart]
+        sub=round(sum(line_amount(x['qty'],x['rate']) for x in cart),2)
+        tax=round(total-sub,2)
+        due,advance=bill_position(cid,created)
+        initial=min(paid,total)
+        amounts=_receipt_amounts(items,sub,tax,total,due,advance,initial,method,
+                                 initial=initial,extra=round(paid-initial,2))
+        language=billing_options.bill_language
+        number=translate('Draft') if language=='ta' else 'Draft'
+        data=dict(number=number,created=created,name=customer[0],phone=customer[1],address=customer[2],
+                  gstin=customer[3],walkin=not cid,items=items,amounts=amounts,subtotal=sub,tax=tax,total=total)
+        paper=billing_options.paper
+        logo=receipt_logo().read_bytes()
+        def render(monochrome):
+            return Bill(data,shop,BytesIO(logo),paper,language,monochrome)
+        return BillPreview(root,ui,render,paid)
+    except (ValueError,sqlite3.Error,KeyError,TypeError,OverflowError,OSError,tk.TclError) as ex:
+        messagebox.showerror('Print preview',str(ex))
+        return None
 
 def receipt_logo():
     """Use the configured or bundled original artwork, including older file names."""
@@ -3813,59 +3933,174 @@ bill_search.bind('<Return>',choose_bill_match)
 
 DRAFT_FILE=DATA/'current_bill_draft.json'
 active_draft=None
+active_hold=None
+_missing_hold='Held bill not found. Check the list before continuing.'
+_bill_errors=(OSError,ValueError,KeyError,TypeError,OverflowError,sqlite3.Error)
+
+def _bill_snapshot():
+    editor=_active_cart_editor.get('finish')
+    if editor and not editor():return
+    validate_cart(cart)
+    bill_calendar.rollover()
+    day=parse_bill_date(bill_date.get())
+    currency(paid_text.get() or '0')
+    if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
+    return {'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),'bill_date':day.isoformat(),
+            'paid':bill_paid.get(),'cart':cart,'saved':datetime.now().isoformat(timespec='microseconds')}
+
+def _validated_snapshot(data):
+    # Validate before displacing any in-progress work. Held bills never reserve stock.
+    if not isinstance(data,dict):raise ValueError('Invalid draft file.')
+    draft=data['cart']
+    validate_cart(draft)
+    day=parse_bill_date(data.get('bill_date',datetime.now().date().isoformat()))
+    cid=data.get('customer_id')
+    customer='Walk-in'
+    if cid:
+        r=con.execute('SELECT name FROM customers WHERE id=?',(cid,)).fetchone()
+        if not r:raise ValueError('The customer in this draft no longer exists.')
+        customer=f'{cid} | {r[0]}'
+    method=data.get('method','Cash')
+    if method not in bill_method.codes:raise ValueError('Unknown payment method.')
+    amount=currency(data.get('paid') or '0')
+    return draft,day,customer,method,amount
+
+def _restore_snapshot(snapshot,hold_id=None,draft_id=None):
+    global active_draft,active_hold
+    draft,day,customer,method,amount=snapshot
+    editor=_active_cart_editor.get('finish')
+    if editor:editor(save=False)
+    active_draft,active_hold=draft_id,hold_id
+    cart[:]=draft
+    bill_date.set(day.isoformat())
+    customer_search.set('')
+    bill_customer.set(customer)
+    bill_method.set(method)
+    paid_text.set(str(amount))
+    render_cart()
+
+def _finish_draft():
+    global active_draft
+    if active_draft:
+        try:
+            if DRAFT_FILE.exists() and json.loads(DRAFT_FILE.read_text(encoding='utf-8')).get('saved')==active_draft:
+                DRAFT_FILE.unlink()
+        except (OSError,ValueError,AttributeError):
+            messagebox.showwarning('Bill saved','The draft could not be cleared. Do not enter this bill twice.')
+    active_draft=None
+
+def _new_cart():
+    global active_hold
+    cart.clear()
+    active_hold=None
+    _finish_draft()
+    bill_calendar.today()
+    paid_text.set('0')
+    bill_method.set('Cash')
+    bill_customer.set('Walk-in')
+    customer_search.set('')
+    render_cart()
+    _show_hold_count()
+
 def save_bill_draft():
     global active_draft
     try:
-        editor=_active_cart_editor.get('finish')
-        if editor and not editor():return
-        validate_cart(cart)
-        bill_calendar.rollover()
-        day=parse_bill_date(bill_date.get())
-        currency(paid_text.get() or '0')
-        if not bill_customer.get():raise ValueError('Select a customer or Walk-in.')
-        if DRAFT_FILE.exists() and not messagebox.askyesno('Replace draft','Replace the saved draft with this bill?'):return
-        payload={'customer_id':combo_id(bill_customer.get()),'method':bill_method.get(),'bill_date':day.isoformat(),
-                 'paid':bill_paid.get(),'cart':cart,'saved':datetime.now().isoformat(timespec='microseconds')}
-        tmp=DRAFT_FILE.with_suffix('.tmp')
-        tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
-        tmp.replace(DRAFT_FILE)
-        active_draft=payload['saved']
+        payload=_bill_snapshot()
+        if not payload:return
+        if active_hold is not None:
+            _write_hold(payload)
+        else:
+            if DRAFT_FILE.exists() and not messagebox.askyesno('Replace draft','Replace the saved draft with this bill?'):return
+            tmp=DRAFT_FILE.with_suffix('.tmp')
+            tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding='utf-8')
+            tmp.replace(DRAFT_FILE)
+            active_draft=payload['saved']
         messagebox.showinfo('Draft saved','Bill saved locally. Stock and balances are unchanged.')
         return True
-    except (ValueError,OSError,sqlite3.Error) as ex:
+    except _bill_errors as ex:
         messagebox.showerror('Draft error',str(ex))
 
 def resume_bill_draft():
-    global active_draft
     if not DRAFT_FILE.exists():return messagebox.showinfo('Draft','No saved draft found.')
-    if cart and not messagebox.askyesno('Resume draft','Replace the current unsaved bill with the saved draft?'):return
     try:
         data=json.loads(DRAFT_FILE.read_text(encoding='utf-8'))
-        if not isinstance(data,dict):raise ValueError('Invalid draft file.')
-        draft=data['cart']
-        validate_cart(draft)
-        day=parse_bill_date(data.get('bill_date',datetime.now().date().isoformat()))
-        cid=data.get('customer_id')
-        customer='Walk-in'
-        if cid:
-            r=con.execute('SELECT name FROM customers WHERE id=?',(cid,)).fetchone()
-            if not r:raise ValueError('The customer in this draft no longer exists.')
-            customer=f'{cid} | {r[0]}'
-        method=data.get('method','Cash')
-        if method not in bill_method.codes:raise ValueError('Unknown payment method.')
-        amount=currency(data.get('paid') or '0')
-        editor=_active_cart_editor.get('finish')
-        if editor:editor(save=False)
-        cart[:]=draft
-        bill_date.set(day.isoformat())
-        customer_search.set('')
-        bill_customer.set(customer)
-        bill_method.set(method)
-        paid_text.set(str(amount))
-        active_draft=data.get('saved')
-        render_cart()
+        snapshot=_validated_snapshot(data)
+        if active_hold is not None:
+            if not _park_before_switch():return
+        elif cart and not messagebox.askyesno('Resume draft','Replace the current unsaved bill with the saved draft?'):return
+        _restore_snapshot(snapshot,draft_id=data.get('saved'))
         messagebox.showinfo('Draft resumed','Review rates and quantities before saving.')
-    except (OSError,ValueError,KeyError,TypeError,OverflowError,sqlite3.Error) as ex:messagebox.showerror('Draft error',str(ex))
+    except _bill_errors as ex:messagebox.showerror('Draft error',str(ex))
+
+def _show_hold_count():
+    count=con.execute('SELECT COUNT(*) FROM held_bills').fetchone()[0]
+    held_button.set(text=f'Held ({count})')
+
+def _write_hold(data):
+    fields=(data['saved'],data['customer_id'],data['bill_date'],cart_total(),json.dumps(data,ensure_ascii=False))
+    with con:
+        if active_hold is None:
+            return con.execute('INSERT INTO held_bills(saved,customer_id,day,total,payload) VALUES(?,?,?,?,?)',fields).lastrowid
+        updated=con.execute('UPDATE held_bills SET saved=?,customer_id=?,day=?,total=?,payload=? WHERE id=?',
+                            (*fields,active_hold))
+        if updated.rowcount!=1:raise ValueError(_missing_hold)
+    return active_hold
+
+def hold_current_bill():
+    try:
+        payload=_bill_snapshot()
+        if not payload:return
+        number=_write_hold(payload)
+    except _bill_errors as ex:
+        messagebox.showerror('Held bills',str(ex))
+        return
+    _new_cart()
+    bill_search.focus_set()
+    return number
+
+def _park_before_switch():
+    if not cart:return True
+    if messagebox.askyesno('Held bills','Hold the current bill before opening the selected one?',default='no'):
+        return hold_current_bill() is not None
+    return False
+
+def resume_held_bill(number):
+    if active_hold==number:
+        messagebox.showinfo('Held bills','This bill is already open.')
+        return
+    try:
+        row=con.execute('SELECT payload FROM held_bills WHERE id=?',(number,)).fetchone()
+        if not row:raise ValueError(_missing_hold)
+        snapshot=_validated_snapshot(json.loads(row[0]))
+        if not _park_before_switch():return
+        _restore_snapshot(snapshot,hold_id=number)
+        return True
+    except _bill_errors as ex:messagebox.showerror('Held bills',str(ex))
+
+def discard_held_bill(number):
+    if active_hold==number:
+        messagebox.showwarning('Held bills','Finish or clear the open bill before discarding its saved copy.')
+        return
+    try:
+        row=con.execute('SELECT c.name,h.total FROM held_bills h LEFT JOIN customers c ON c.id=h.customer_id WHERE h.id=?',(number,)).fetchone()
+        if not row:raise ValueError(_missing_hold)
+        title=locale.text('Delete held bill?')
+        who=row[0] or locale.text('Walk-in')
+        if not messagebox.askyesno(title,f'{title}\n\n#{number}   ·   {who}   ·   {money(row[1])}',default='no',icon='warning'):return
+        with con:
+            if con.execute('DELETE FROM held_bills WHERE id=?',(number,)).rowcount!=1:raise ValueError(_missing_hold)
+        _show_hold_count()
+        return True
+    except (sqlite3.Error,ValueError) as ex:messagebox.showerror('Held bills',str(ex))
+
+def open_held_bills():
+    def load():
+        return rows('''SELECT h.id,c.name,h.day,h.saved,h.total FROM held_bills h
+                       LEFT JOIN customers c ON c.id=h.customer_id ORDER BY h.saved DESC,h.id DESC''')
+    if not con.execute('SELECT 1 FROM held_bills LIMIT 1').fetchone():
+        messagebox.showinfo('Held bills','No held bills. Use Hold on a new bill to continue it later.')
+        return
+    return show_held_bills(root,ui,load,resume_held_bill,discard_held_bill)
 
 def save_and_print():
     iid=create_invoice(open_output=False)
@@ -4166,7 +4401,9 @@ def v61_shutdown():
             root.destroy()
             return
     if cart:
-        choice=messagebox.askyesnocancel('Unsaved bill','Save the current bill as a draft before closing?')
+        prompt=('Save changes to the held bill before closing?' if active_hold is not None
+                else 'Save the current bill as a draft before closing?')
+        choice=messagebox.askyesnocancel('Unsaved bill',prompt)
         if choice is None:return
         if choice and not save_bill_draft():return
     day=closing_now().date().isoformat()
@@ -4371,8 +4608,18 @@ def refresh_all():
     refresh_sales_report()
     refresh_account_payment_history()
     refresh_combo(cp_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
-    refresh_combo(bill_customer,'SELECT id,name FROM customers ORDER BY name',blank=True)
+    # An edit to a customer's name must not detach the active sale from their account.
+    selected_id=combo_id(bill_customer.get())
     filter_bill_customers()
+    if selected_id:
+        selected=con.execute('SELECT name FROM customers WHERE id=?',(selected_id,)).fetchone()
+        if selected:
+            label=f'{selected_id} | {selected[0]}'
+            if label not in bill_customer['values']:customer_search.set('')
+            bill_customer.set(label)
+        else:
+            bill_customer.set('')
+        refresh_account_preview()
     refresh_combo(bill_product,catalog_query)
     current=con.execute('SELECT id,rate,unit FROM products WHERE id=?',(combo_id(bill_product.get()),)).fetchone()
     if current!=_rate_snapshot:selected_product()
@@ -4440,6 +4687,14 @@ ui.listen(locale.apply)
 startup_lock.release()
 if ROLE in ('sales','stock'):root.after(1300,watch_link)
 if ROLE=='all':root.bind('<F3>',lambda event:navigate('Purchases'))
+if ROLE!='stock':
+    _show_hold_count()
+    ui.listen(fit_bill_actions)
+    def billing_shortcut(event):
+        if nb.select()==str(tab_pages['New Bill']) and not root.grab_current():
+            {'F4':preview_current_bill,'F6':hold_current_bill,'F7':open_held_bills}[event.keysym]()
+            return 'break'
+    for key in ('<F4>','<F6>','<F7>'):root.bind(key,billing_shortcut)
 if __name__ == '__main__':
     try:
         if os.name=='nt':root.state('zoomed')

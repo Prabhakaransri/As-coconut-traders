@@ -92,7 +92,7 @@ def smoke():
                     user32.PostMessageW(hwnd, 0x0111, 1, 0)  # OK
                 elif closing in title or translate(closing) in title:
                     user32.PostMessageW(hwnd, 0x0111, 7, 0)  # Exit without sending
-                elif f'ASCT {role}' in title and 'V82.4' in title:
+                elif f'ASCT {role}' in title and 'V82.5' in title:
                     handle = hwnd
                 elif 'Unhandled exception' in title or 'Error' in title or 'பிழை' in title:
                     raise AssertionError(f'{role}: {title}')

@@ -1,4 +1,4 @@
-# AS Coconut Traders · V82.4 for Windows x64
+# AS Coconut Traders · V82.5 for Windows x64
 
 One setup offers two ways to work. Try All-in-One or open the separate editors. Both use the same local SQLite database in your usual Windows account. Each saved transaction is shared. Enter it only once.
 
@@ -18,8 +18,8 @@ To switch, save your work and close All-in-One. You can now open Sales and Purch
 ## Upgrade safely
 
 1. Close all previous versions. Copy the entire `%LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start` folder to a safe location. This includes the database, local receipts, settings and owner files.
-2. Extract the Setup ZIP and run `AS_Coconut_Traders_Setup_V82.4.exe` once. Keep desktop shortcuts selected. For a portable installation, extract the entire portable ZIP together. Keep `ASCT_AllInOne.exe`, `ASCT_Sales.exe`, `ASCT_Stock.exe`, `ASCT_Owner.exe` and `_internal` together. Use your usual Windows account.
-3. V82.4 uses the V82.3 database unchanged. When upgrading from an earlier database, before the first schema change the app takes a verified SQLite backup in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
+2. Extract the Setup ZIP and run `AS_Coconut_Traders_Setup_V82.5.exe` once. Keep desktop shortcuts selected. For a portable installation, extract the entire portable ZIP together. Keep `ASCT_AllInOne.exe`, `ASCT_Sales.exe`, `ASCT_Stock.exe`, `ASCT_Owner.exe` and `_internal` together. Use your usual Windows account.
+3. V82.5 adds a table for held bills in the same database. Before adding the table, the app makes a verified SQLite backup of the existing database in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
 4. Verify shop identity, recent bills, customer balances and quantities. If a familiar account appears blank, close the app and check your Windows profile and original folder before entering any transactions. Never use **Complete business reset** to upgrade.
 5. Check one existing bill in **Bill history → View bill → Print preview**. Match the printer tray to the selected A6 or A5 size. Physical printing depends on the installed printer and PDF viewer. WhatsApp messages and attachments need manual review and sending.
 
@@ -35,7 +35,7 @@ The four bill variants have separate filenames, for example `_A5_TA.pdf`. Older 
 
 ## Display settings
 
-V82.4 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
+V82.5 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
 
 The menu collapses to icons on smaller displays. Hover over an icon to see the page name or click the menu button next to the page title to expand it. Scroll to reach the lower panels.
 
@@ -53,6 +53,13 @@ In All-in-One or Sales, under **New Bill → Bill date**, select **Yesterday** o
 Choose the supplier and enter the product, quantity and cost. **Add item** stages another line. **Save purchase** or **Ctrl+S** also includes the last filled line. Review the displayed total and confirm once. Sales and Purchase & Stock refresh each other's stock within a few seconds. If a quantity changed while you were entering a stock correction, reselect the item before saving.
 
 In Owner Dashboard, use the date controls and double-click a sale to see the products, quantities, rates and totals. On a narrow screen switch between sales and stock. Inventory quantities and value always reflect **current stock** at the current recorded unit cost. The other totals use the chosen period. Sales include GST. Net profit uses sales before GST minus the cost of the items sold and recorded expenses. The app records the product cost at the time a new bill is saved, including late entries. Bills without a saved cost use the current cost as an estimate. Missing or zero costs can overstate profit.
+
+## Switching between customers
+
+- In Sales or All-in-One, use **F4** in New Bill to review the selected Tamil or English bill on A6 or A5. Switch between colour and black and white, zoom or change pages. Esc returns to editing. A preview does not save or print a bill.
+- **Hold (F6)** keeps the current bill and opens a fresh cart. **Held (F7)** lists unfinished bills, including those from previous sessions. Double-click a row to resume. If another bill is open you can hold it first. Holding the same bill again updates it. Clearing the cart leaves its held copy available. Use Delete in Held to discard a saved copy.
+- The original bill date, items, customer and payment fields are retained. Holding a bill makes no payment or sale entry, consumes no invoice number and reserves no stock. Check rates, stock and payment again when resuming. Posting a held bill removes it from Held in the same transaction.
+- Use **Ctrl+F** for Bill history. Find a customer, phone number or bill number. Select a date and Paid or Unpaid to see totals for the matching bills. These filters leave the payment selector unchanged. For account credits, check Customer Ledger.
 
 ## Daily work
 

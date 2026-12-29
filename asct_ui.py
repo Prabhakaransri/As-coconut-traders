@@ -290,7 +290,7 @@ class Navigation:
         self.role_label=tk.Label(self.frame,text='All-in-One' if combined else 'Purchase & Stock' if stock else 'Sales',
                                  fg=WHITE,bg='#A9440B' if combined else '#08785C' if stock else BLUE,
                                  font=ui.font(16,'bold'),bd=0)
-        self.foot=tk.Label(self.frame,text='ASCT   /   V82.4',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
+        self.foot=tk.Label(self.frame,text='ASCT   /   V82.5',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
         self.menu=tk.Canvas(self.frame,bg=DARK,highlightthickness=0,bd=0)
         self.scroll=ttk.Scrollbar(self.frame,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=self.scroll.set)

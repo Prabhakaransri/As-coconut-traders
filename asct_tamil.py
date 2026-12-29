@@ -739,6 +739,10 @@ def _translate_caption(s):
         return _translate_caption(s[:-1].rstrip()) + ':'
     if re.fullmatch(r'\d+ bills?', s):
         return s.split()[0] + (' பில்' if s.startswith('1 ') else ' பில்கள்')
+    if re.fullmatch(r'Held \(\d+\)', s):
+        return 'நிறுத்தியவை ' + s[5:]
+    if s.startswith('Editing held bill #'):
+        return 'நிறுத்திய பில் ' + s[s.index('#'):] + '  ·  திருத்தம்'
     if re.fullmatch(r'Items\s*\(\d+\)', s):
         return _WORDS['Items'] + '  ' + s[s.index('('):]
     if s.startswith('Rate / '):
@@ -850,6 +854,42 @@ _WORDS.update({
         'பதிவுகளைச் சேமித்து Sales, Purchase & Stock செயலிகளை மூடிவிட்டு All-in-One திறக்கவும். ஏற்கெனவே திறந்திருந்தால் பணிப்பட்டியில் தேர்ந்தெடுக்கவும்.',
     'This editor or All-in-One is already open. To switch, save your work and close the other window first.':
         'இந்தச் செயலி அல்லது All-in-One ஏற்கெனவே திறந்துள்ளது. மாறுவதற்கு முன் பதிவுகளைச் சேமித்து அந்தச் சாளரத்தை மூடவும்.',
+})
+
+_WORDS.update({
+    'Back to edit':'திருத்தத்திற்குத் திரும்பு',
+    'Fit page':'முழுப் பக்கம்',
+    'Black & white':'கருப்பு வெள்ளை',
+    'Not yet saved':'இன்னும் சேமிக்கவில்லை',
+    'Bill no., customer or phone':'பில் எண், பெயர், போன்',
+    'Clear filters':'மீட்டமை',
+    'All':'அனைத்தும்',
+    'Unpaid':'பாக்கி',
+    'Preview   F4':'முன்னோட்டம்   F4',
+    'Hold   F6':'நிறுத்து   F6',
+    'Hold':'நிறுத்து',
+    'Double-click to edit':'திருத்த இருமுறை கிளிக் செய்யவும்',
+    'An unfinished bill uses this customer. Finish the bill first.':
+        'இந்த வாடிக்கையாளருக்கு முடிக்காத பில் உள்ளது. முதலில் பில்லை முடிக்கவும்.',
+    'Held bills':'நிறுத்தி வைத்த பில்கள்',
+    'Resume bill':'பில்லைத் தொடர்க',
+    'On hold':'நிறுத்திய நேரம்',
+    'These bills do not reserve stock. Check quantities and rates before saving.':
+        'இந்த பில்களுக்கு இருப்பு ஒதுக்கப்படவில்லை. சேமிக்கும் முன் அளவு, விலையைச் சரிபார்க்கவும்.',
+    'No held bills. Use Hold on a new bill to continue it later.':
+        'நிறுத்திய பில்கள் இல்லை. பிறகு தொடர புதிய பில்லில் நிறுத்து என்பதை அழுத்தவும்.',
+    'Hold the current bill before opening the selected one?':
+        'தேர்ந்தெடுத்த பில்லைத் திறக்கும் முன் தற்போதைய பில்லை நிறுத்தி வைக்கவா?',
+    'This bill is already open.':'இந்த பில் ஏற்கெனவே திறந்துள்ளது.',
+    'Finish or clear the open bill before discarding its saved copy.':
+        'நகலை நீக்கும்முன் திறந்துள்ள பில்லைச் சேமிக்கவும் அல்லது காலி செய்யவும்.',
+    'Held bill not found. Check the list before continuing.':
+        'நிறுத்திய பில் கிடைக்கவில்லை. தொடரும் முன் பட்டியலைச் சரிபார்க்கவும்.',
+    'Delete held bill?':'நிறுத்திய பில்லை நீக்கவா?',
+    'Save changes to the held bill before closing?':'மூடும் முன் நிறுத்திய பில்லில் மாற்றங்களைச் சேமிக்கவா?',
+    'The draft could not be cleared. Do not enter this bill twice.':
+        'வரைவை நீக்க முடியவில்லை. இந்த பில்லை மீண்டும் பதிவிட வேண்டாம்.',
+    'Double-click quantity or rate to edit':'அளவு, விலையைத் திருத்த இருமுறை கிளிக் செய்யவும்',
 })
 
 _FOLDED = {k.casefold():v for k,v in _WORDS.items()}

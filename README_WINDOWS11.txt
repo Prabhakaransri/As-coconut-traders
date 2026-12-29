@@ -1,10 +1,10 @@
-AS Coconut Traders | Premium Billing V82.4 | Windows x64
+AS Coconut Traders | Premium Billing V82.5 | Windows x64
 
 Close the old app. Keep a separate backup of the entire folder
 %LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start
 before upgrading. Use the same Windows account as before.
 
-Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.4.exe once.
+Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.5.exe once.
 Keep desktop shortcuts selected. For the portable edition, extract the
 whole portable ZIP. Keep all four EXEs together beside _internal.
 
@@ -37,7 +37,13 @@ For a late bill, select Yesterday or pick a day in the calendar.
 Check the date before saving. The new invoice, receipt and stock movement
 use that date. A saved draft retains its date. A new bill resets to today.
 Review any closing report already sent for the chosen day.
-In New Bill, use Ctrl+S to save and open the PDF.
+In New Bill, press F4 to preview before saving. Esc returns to editing.
+Use Hold (F6) for an unfinished bill. Press F7 to open Held and double-click
+a bill to resume. Holding it again updates the same bill. The bill date
+and payment fields are retained, with no sale recorded or stock reserved.
+Check stock, payment and rates on return. Ctrl+S saves and opens the PDF.
+Use Ctrl+F to find saved bills by number, phone, customer or date.
+Paid and Unpaid refer to invoice payments. Check the ledger for credits.
 Use the language button near the zoom controls to change the app language,
 bill language and portrait paper size. Choose Tamil or English for each.
 Use A6 (105 x 148 mm) or A5 (148 x 210 mm) and click Save.
