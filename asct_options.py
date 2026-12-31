@@ -19,10 +19,15 @@ class BillingOptions:
         self.bill_language='ta' if saved.get('bill_language')=='ta' else 'en'
         self.paper='A5' if saved.get('paper')=='A5' else 'A6'
 
-    def save(self,app_language,bill_language,paper):
+        # Old installations printed in black and white, independent of the colour PDF archive.
+        self.print_colour=saved.get('print_colour') is True
+
+    def save(self,app_language,bill_language,paper,print_colour=None):
+        if print_colour is None:print_colour=self.print_colour
+        if not isinstance(print_colour,bool):raise ValueError('Invalid print mode.')
         if app_language not in ('en','ta') or bill_language not in ('en','ta') or paper not in ('A5','A6'):
             raise ValueError('Invalid language or paper size.')
-        value=dict(app_language=app_language,bill_language=bill_language,paper=paper)
+        value=dict(app_language=app_language,bill_language=bill_language,paper=paper,print_colour=print_colour)
         with tempfile.NamedTemporaryFile(dir=self.path.parent,delete=False,mode='w',encoding='utf-8') as temp:
             tmp=Path(temp.name)
         try:
@@ -31,6 +36,7 @@ class BillingOptions:
         finally:
             tmp.unlink(missing_ok=True)
         self.app_language,self.bill_language,self.paper=app_language,bill_language,paper
+        self.print_colour=print_colour
 
     @property
     def suffix(self):

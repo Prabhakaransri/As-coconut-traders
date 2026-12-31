@@ -117,7 +117,7 @@ class OwnerDashboard:
         else:
             enable_native_dpi()
             root = self.root = tk.Tk()
-            root.title('ASCT Owner  |  V82.5  ·  AS Coconut Traders')
+            root.title('ASCT Owner  |  V82.6  ·  AS Coconut Traders')
             ui = self.ui = Display(root, data)
             ui.role = 'owner'
             self.locale = ui.locale = Localizer(root, ui, BillingOptions(data, role='owner'))

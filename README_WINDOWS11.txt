@@ -1,10 +1,10 @@
-AS Coconut Traders | Premium Billing V82.5 | Windows x64
+AS Coconut Traders | Premium Billing V82.6 | Windows x64
 
 Close the old app. Keep a separate backup of the entire folder
 %LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start
 before upgrading. Use the same Windows account as before.
 
-Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.5.exe once.
+Extract the Setup ZIP. Run AS_Coconut_Traders_Setup_V82.6.exe once.
 Keep desktop shortcuts selected. For the portable edition, extract the
 whole portable ZIP. Keep all four EXEs together beside _internal.
 
@@ -32,6 +32,16 @@ Use the header minus and plus buttons to adjust text size from 90% to 140%.
 Click the percentage or press Ctrl+0 to reset to 100%.
 Use the menu button to expand the navigation on smaller displays.
 
+On New Bill use + beside Customer, or open Customers. Fill Old pending
+OR Unused advance for money carried over from outside the app. Leave both
+blank for a settled account. Use Save & bill to select the new customer.
+To correct an opening amount, select a row and save changes. Check the
+current amount in the table. Record later payments in Customer Ledger.
+
+To buy bags, use Purchases and choose Packing Bag or open Buy bags.
+Bag stock & price lets you set your existing count and selling rate.
+In New Bill choose Packing Bag or use Add bags. Enter whole bags only.
+
 In Sales or All-in-One, press F2 for New Bill. Bill date defaults to today.
 For a late bill, select Yesterday or pick a day in the calendar.
 Check the date before saving. The new invoice, receipt and stock movement
@@ -48,6 +58,9 @@ Use the language button near the zoom controls to change the app language,
 bill language and portrait paper size. Choose Tamil or English for each.
 Use A6 (105 x 148 mm) or A5 (148 x 210 mm) and click Save.
 The default is English and A6. The size and language also appear beside Bill total.
+Choose Colour or Black & white on New Bill, in F4 or in Language & print.
+The choice also applies to reprints. The default is Black & white.
+Original bill PDFs stay in colour. Colour printing needs a colour printer.
 Preview a saved invoice in Bill history and test your own printer.
 If a PDF opens for manual printing, choose the matching paper and Actual size.
 WhatsApp sharing requires you to attach the image and send it manually.

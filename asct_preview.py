@@ -11,9 +11,10 @@ class BillPreview(tk.Toplevel):
     """Read-only snapshot. Keep only the current page's bitmap at print resolution."""
     zoom_steps = (1, 1.25, 1.5, 1.75, 2, 2.5, 3)
 
-    def __init__(self, parent, ui, render, paid):
+    def __init__(self, parent, ui, render, paid, set_colour):
         self.render = render
-        bill = render(False)
+        self.set_colour = set_colour
+        bill = render(not ui.locale.options.print_colour)
         first = next(bill.images())
         super().__init__(parent)
         self.withdraw()
@@ -76,7 +77,7 @@ class BillPreview(tk.Toplevel):
         language = 'தமிழ்' if bill.ta else 'English'
         tk.Label(side, text=f'{bill.paper}   ·   {language}', font=ui.font(15, 'bold'),
                  fg=MUTED, bg=WHITE).pack(anchor='w', pady=px(4 if compact else 10))
-        self.monochrome = tk.BooleanVar(self, value=False)
+        self.monochrome = tk.BooleanVar(self, value=not ui.locale.options.print_colour)
         ttk.Style(self).configure('Preview.TCheckbutton', background=WHITE, foreground=INK,
                                   font=ui.font(14))
         self.print_mode = ttk.Checkbutton(side, style='Preview.TCheckbutton', text='Black & white',
@@ -130,6 +131,9 @@ class BillPreview(tk.Toplevel):
         self.following.state(['!disabled' if self.page+1 < count else 'disabled'])
 
     def _toggle_mode(self):
+        if not self.set_colour(not self.monochrome.get()):
+            self.monochrome.set(not self.ui.locale.options.print_colour)
+            return
         self.bill = self.render(self.monochrome.get())
         self.change_page(0)
 

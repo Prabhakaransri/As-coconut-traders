@@ -137,7 +137,7 @@ class Localizer:
         win.resizable(False,False)
         px=self.ui.px
         opt=self.options
-        choices=[opt.app_language,opt.bill_language,opt.paper]
+        choices=[opt.app_language,opt.bill_language,opt.paper,opt.print_colour]
         bg='#FFFFFF'
         win.configure(bg='#B7CBE5',padx=1,pady=1)
         page=tk.Frame(win,bg=bg)
@@ -150,14 +150,15 @@ class Localizer:
         def button(text,callback,primary):
             base='#2059D8' if primary else '#ECF2FB'
             b=tk.Button(page,command=callback,bd=0,relief='flat',bg=base,activebackground=base,
-                        highlightthickness=1,highlightbackground=base,cursor='hand2',height=px(38),width=px(132))
+                        highlightthickness=1,highlightbackground=base,cursor='hand2',height=px(38),width=px(161))
             b.art=ImageTk.PhotoImage(caption_image(text,px(14),True,'#FFFFFF' if primary else '#193D75'))
             b.configure(image=b.art)
             return b
         title('மொழி & அச்சு  /  Language & print',19).grid(row=0,column=0,columnspan=3,sticky='w',pady=(0,px(14)))
         rows=[('செயலி / App language',[('ta','தமிழ்'),('en','English')]),
               ('பில் / Bill language',[('ta','தமிழ்'),('en','English')]),
-              ('தாள் / Paper size',[('A6','A6'),('A5','A5')])]
+              ('தாள் / Paper size',[('A6','A6'),('A5','A5')]),
+              ('அச்சு / Print mode',[(False,self.text('Black & white')),(True,self.text('Colour'))])]
         def pick(i,key,focus=True):
             choices[i]=key
             for j,(value,caption) in enumerate(rows[i][1],1):
@@ -176,8 +177,8 @@ class Localizer:
                 b.grid(row=i+1,column=j,padx=px(3),pady=px(5))
                 buttons[i,j]=b
             pick(i,choices[i],False)
-        title('A6   105 × 148 mm      /      A5   148 × 210 mm',13,False).grid(
-            row=4,column=0,columnspan=3,sticky='e',pady=(px(3),px(14)))
+        title('A6  105 × 148 mm   ·   A5  148 × 210 mm',12,False).grid(
+            row=5,column=0,columnspan=3,sticky='e',pady=(px(3),px(12)))
         def close():
             self.dialog=None
             win.destroy()
@@ -189,8 +190,8 @@ class Localizer:
                 return
             close()
             self.ui._apply()
-        button('ரத்து / Cancel',close,False).grid(row=5,column=1,padx=px(3))
-        button('சேமி / Save',submit,True).grid(row=5,column=2,padx=px(3))
+        button('ரத்து / Cancel',close,False).grid(row=6,column=1,padx=px(3))
+        button('சேமி / Save',submit,True).grid(row=6,column=2,padx=px(3))
         win.protocol('WM_DELETE_WINDOW',close)
         win.bind('<Escape>',lambda event:close())
         win.bind('<Return>',lambda event:submit())

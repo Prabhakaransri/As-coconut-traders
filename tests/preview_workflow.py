@@ -61,10 +61,13 @@ def test_preview_pages():
             equal(win.page, 0)
             win.following.invoke()
             equal(win.page, 1)
-            win.print_mode.invoke()
             equal((win.page, win.bill.logo.mode), (1, 'L'))
             win.print_mode.invoke()
             equal((win.page, win.bill.logo.mode), (1, 'RGB'))
+            assert BillingOptions(DATA).print_colour
+            win.print_mode.invoke()
+            equal((win.page, win.bill.logo.mode), (1, 'L'))
+            assert not BillingOptions(DATA).print_colour
             win.zoom_by(2)
             root.update()
             assert win.photo.width() > first

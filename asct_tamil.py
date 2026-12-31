@@ -741,6 +741,8 @@ def _translate_caption(s):
         return s.split()[0] + (' பில்' if s.startswith('1 ') else ' பில்கள்')
     if re.fullmatch(r'Held \(\d+\)', s):
         return 'நிறுத்தியவை ' + s[5:]
+    if s.startswith('Edit customer #'):
+        return 'திருத்தம் ' + s[s.index('#'):]
     if s.startswith('Editing held bill #'):
         return 'நிறுத்திய பில் ' + s[s.index('#'):] + '  ·  திருத்தம்'
     if re.fullmatch(r'Items\s*\(\d+\)', s):
@@ -890,6 +892,42 @@ _WORDS.update({
     'The draft could not be cleared. Do not enter this bill twice.':
         'வரைவை நீக்க முடியவில்லை. இந்த பில்லை மீண்டும் பதிவிட வேண்டாம்.',
     'Double-click quantity or rate to edit':'அளவு, விலையைத் திருத்த இருமுறை கிளிக் செய்யவும்',
+})
+
+_WORDS.update({
+    'New customer':'புதிய வாடிக்கையாளர்',
+    'Save changes':'மாற்றத்தைச் சேமி',
+    'Save   Ctrl+S':'சேமி   Ctrl+S',
+    'Save & bill':'சேமித்து பில் போடு',
+    'Opening balance':'தொடக்க இருப்பு',
+    'Old pending (₹)':'பழைய பாக்கி (₹)',
+    'Unused advance (₹)':'முன்பணம் (₹)',
+    'Enter one amount or leave both blank.':'ஒரு தொகையை மட்டும் உள்ளிடவும்.',
+    'Current advance':'மீதி முன்பணம்',
+    'Check opening amount':'தொகையைச் சரிபார்க்கவும்',
+    'Bulk balances':'பலரின் இருப்பு',
+    'Unsaved customer':'சேமிக்காத விவரங்கள்',
+    'Discard unsaved customer changes?':'சேமிக்காத வாடிக்கையாளர் மாற்றங்களைக் கைவிடவா?',
+    'Back to customers':'வாடிக்கையாளர்களுக்குத் திரும்பு',
+    'Save changes to this customer?':'இந்த வாடிக்கையாளர் விவரங்களை மாற்றிச் சேமிக்கவா?',
+    'Use this customer on the current unsaved bill?':'இப்போது திறந்துள்ள பில்லில் இந்த வாடிக்கையாளரைச் சேர்க்கவா?',
+    'Opening balance changed. Reload the customer and try again.':
+        'தொடக்க இருப்பு மாறியுள்ளது. மீண்டும் வாடிக்கையாளரைத் தேர்வு செய்து முயலவும்.',
+    'Replace the opening balance? A backup will be saved first. Existing bills stay unchanged.':
+        'தொடக்க இருப்பை மாற்றவா? முதலில் காப்புநகல் எடுக்கப்படும். பழைய பில்கள் மாறாது.',
+    'Buy bags':'பை வாங்கு',
+    'Bags left':'மீதிப் பைகள்',
+    'Bag stock & price':'பை இருப்பும் விலையும்',
+    'For bag stock, use Purchase & Stock → Buy bags.':'பைகளைச் சேர்க்க கொள்முதல் & இருப்பு → பை வாங்கு பயன்படுத்தவும்.',
+    'Packing Bag uses Nos and zero GST. Its name and unit are fixed.':
+        'சாக்குப் பைக்கு எண்ணிக்கை மற்றும் பூஜ்ஜிய ஜிஎஸ்டி மட்டுமே. பெயரையும் அலகையும் மாற்ற முடியாது.',
+    'Packing Bag is a permanent stock item.':'சாக்குப் பை நிரந்தரப் பொருள்.',
+    'Grouped purchases can only be changed in Purchase history.':
+        'தொகுப்புக் கொள்முதலை கொள்முதல் பதிவுகளில் மட்டும் திருத்தலாம்.',
+    'Colour':'வண்ணம்',
+    'Print mode':'அச்சு நிறம்',
+    'Print this bill on the default Windows printer?':'இந்த பில்லை Windows இயல்புநிலை அச்சுப்பொறியில் அச்சிடவா?',
+    'Use Language & print to change paper or colour.':'தாளையும் நிறத்தையும் மாற்ற மொழி மற்றும் அச்சு அமைப்பைப் பயன்படுத்தவும்.',
 })
 
 _FOLDED = {k.casefold():v for k,v in _WORDS.items()}

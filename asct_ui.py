@@ -290,7 +290,7 @@ class Navigation:
         self.role_label=tk.Label(self.frame,text='All-in-One' if combined else 'Purchase & Stock' if stock else 'Sales',
                                  fg=WHITE,bg='#A9440B' if combined else '#08785C' if stock else BLUE,
                                  font=ui.font(16,'bold'),bd=0)
-        self.foot=tk.Label(self.frame,text='ASCT   /   V82.5',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
+        self.foot=tk.Label(self.frame,text='ASCT   /   V82.6',bg=DARK,fg='#BDD2F3',font=ui.font(13,'bold'))
         self.menu=tk.Canvas(self.frame,bg=DARK,highlightthickness=0,bd=0)
         self.scroll=ttk.Scrollbar(self.frame,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=self.scroll.set)
@@ -491,6 +491,8 @@ class Header(tk.Frame):
         billing=self.title.get()=='New Bill'
         if getattr(ui,'role',None)=='all' and self.title.get()=='Purchases':
             self.primary.set(text='Save' if compact else 'Save purchase   Ctrl+S',glyph='save')
+        elif self.title.get()=='Customers':
+            self.primary.set(text='Save' if compact else 'Save   Ctrl+S',glyph='save')
         elif self.stock:
             catalog=self.title.get()=='Purchases'
             self.primary.set(text=('Stock' if compact else 'Products & stock') if catalog else

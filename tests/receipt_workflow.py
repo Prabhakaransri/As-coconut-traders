@@ -122,7 +122,8 @@ def test_receipt_wrap_and_gst():
 def test_print_routing():
     # Always replace the driver, including on the Windows CI runner.
     opened, jobs = [], []
-    def spool(pages, paper, title):
+    def spool(pages, paper, title, *, colour):
+        assert colour is False
         jobs.append((paper, title, [page.size for page in pages]))
         return 42
 
@@ -234,3 +235,46 @@ def test_archive_variants():
 
 
 check('recycle_restore_all_bill_variants',test_archive_variants)
+
+
+def test_print_colour_choices():
+    """Check both physical job bitmaps and the manual PDF path without touching a device."""
+    navigate('New Bill')
+    root.update()
+    before = list(con.iterdump())
+    jobs, opened = [], []
+    def chromatic(image):
+        r, g, b = image.convert('RGB').split()
+        return bool(ImageChops.difference(r, g).getbbox() or ImageChops.difference(r, b).getbbox())
+
+    def spool(pages, paper, title, *, colour):
+        jobs.append((paper, colour, [chromatic(page) for page in pages]))
+        return 11
+
+    with patch.object(tempfile, 'gettempdir', return_value=str(DATA)), \
+            patch.dict(globals(), open_pdf=opened.append), \
+            patch('asct_printer.print_pages') as driver:
+        for paper, language in [('A5', 'ta'), ('A6', 'en')]:
+            billing_options.save('en', language, paper)
+            archive = existing_or_rebuilt_pdf(test_iid)
+            original = archive.read_bytes()
+            for wanted, button in [(True, colour_btn), (False, mono_btn)]:
+                button.invoke()
+                equal(BillingOptions(DATA).print_colour, wanted)
+                equal(button.kind, 'primary')
+                driver.side_effect = spool
+                print_pdf(archive, test_iid)
+                equal(jobs.pop(), (paper, wanted, [wanted]))
+                assert not opened
+                driver.side_effect = PrinterUnavailable('Mode unavailable')
+                print_pdf(archive, test_iid)
+                path = opened.pop()
+                assert ('_Colour_' if wanted else '_BW_') in path.name
+                print_page = sample_page(path, paper)
+                equal(any(chromatic(img.image) for img in print_page.images), wanted)
+                equal(archive.read_bytes(), original)
+        equal(driver.call_count, 8)
+    equal(list(con.iterdump()), before)
+
+
+check('colour_and_bw_windows_jobs_and_pdf_fallback', test_print_colour_choices)

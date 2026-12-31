@@ -20,6 +20,9 @@ class PrinterTest(unittest.TestCase):
         self.spool = Mock()
         self.spool.GetDefaultPrinterW.side_effect = self.default_printer
         self.spool.DocumentPropertiesW.side_effect = self.properties
+        self.default_color = None
+        self.mode_size = 220
+        self.negotiate = None
         self.page = SimpleNamespace(mode='RGB', width=1191, height=1678)
 
     def default_printer(self, data, length):
@@ -34,9 +37,14 @@ class PrinterTest(unittest.TestCase):
             return 240
         if flags == 2:
             mode = printer._DevMode.from_buffer(out)
-            mode.size, mode.extra = 220, 20
+            mode.size, mode.extra = self.mode_size, 240 - self.mode_size
             mode.fields = 0x1000C
             mode.orientation, mode.paper, mode.copies = 2, 9, 3
+            if self.default_color is not None:
+                mode.fields |= 0x800
+                mode.color = self.default_color
+            elif mode.size == 88:
+                out[88:96] = b'PRIVATE!'
             out[225] = b'X'
             return 1
         self.assertEqual(flags, 10)
@@ -45,7 +53,60 @@ class PrinterTest(unittest.TestCase):
         self.assertEqual((mode.orientation, mode.paper, mode.copies), (1, 70, 1))
         self.assertEqual(mode.fields & 0x1000C, 0)
         out[:] = source[:]
+        if self.negotiate:
+            self.negotiate(printer._DevMode.from_buffer(out))
         return 1
+
+    def print_job(self, **options):
+        with patch.object(printer, 'os', SimpleNamespace(name='nt')), \
+             patch.object(printer, '_libraries', return_value=(self.spool, self.gdi)), \
+             patch('PIL.ImageWin.Dib') as dib:
+            job = printer.print_pages([self.page], 'A6', 'Test', **options)
+            dib.assert_called_once_with(self.page)
+            return job
+
+    def test_per_job_colour_and_monochrome_override_opposite_defaults(self):
+        self.assertEqual(printer._DevMode.color.offset, 92)
+        for default, expected, options in [(1, 2, {'colour': True}), (2, 1, {})]:
+            with self.subTest(default=default):
+                self.default_color = default
+                self.assertEqual(self.print_job(**options), 20)
+                settings = self.gdi.CreateDCW.call_args.args[3]
+                actual = printer._DevMode.from_buffer(settings)
+                self.assertEqual(actual.fields & 0x800, 0x800)
+                self.assertEqual(actual.color, expected)
+                self.assertEqual([c.args[-1] for c in self.spool.DocumentPropertiesW.call_args_list],
+                                 [0, 2, 10])  # No DM_UPDATE.
+                self.spool.DocumentPropertiesW.reset_mock()
+        self.assertEqual(self.gdi.StartDocW.call_count, 2)
+
+    def test_mono_driver_still_prints_black_and_white_without_touching_private_data(self):
+        self.mode_size = 88
+        self.assertEqual(self.print_job(), 20)
+        settings = self.gdi.CreateDCW.call_args.args[3]
+        self.assertEqual(settings[88:96], b'PRIVATE!')
+        self.assertFalse(printer._DevMode.from_buffer(settings).fields & 0x800)
+
+    def test_unsupported_colour_falls_back_before_any_job(self):
+        with self.assertRaises(printer.PrinterUnavailable):
+            self.print_job(colour=True)
+        self.spool.ClosePrinter.assert_called_once()
+        self.gdi.CreateDCW.assert_not_called()
+        self.gdi.StartDocW.assert_not_called()
+
+    def test_ignored_reversed_or_truncated_colour_field_never_submits(self):
+        self.default_color = 1
+        for colour, change in [
+                (True, lambda mode: setattr(mode, 'fields', mode.fields & ~0x800)),
+                (True, lambda mode: setattr(mode, 'color', 1)),
+                (False, lambda mode: setattr(mode, 'color', 2)),
+                (True, lambda mode: setattr(mode, 'size', 92))]:
+            self.negotiate = change
+            with self.assertRaises(printer.PrinterUnavailable):
+                self.print_job(colour=colour)
+        self.assertEqual(self.spool.ClosePrinter.call_count, 4)
+        self.gdi.CreateDCW.assert_not_called()
+        self.gdi.StartDocW.assert_not_called()
 
     def test_portrait_job_uses_private_settings_and_one_document(self):
         self.assertEqual(printer._DevMode.paper.offset, 78)

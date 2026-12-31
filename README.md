@@ -1,4 +1,4 @@
-# AS Coconut Traders · V82.5 for Windows x64
+# AS Coconut Traders · V82.6 for Windows x64
 
 One setup offers two ways to work. Try All-in-One or open the separate editors. Both use the same local SQLite database in your usual Windows account. Each saved transaction is shared. Enter it only once.
 
@@ -18,24 +18,30 @@ To switch, save your work and close All-in-One. You can now open Sales and Purch
 ## Upgrade safely
 
 1. Close all previous versions. Copy the entire `%LOCALAPPDATA%\AS_Coconut_Traders_V72_Fresh_Start` folder to a safe location. This includes the database, local receipts, settings and owner files.
-2. Extract the Setup ZIP and run `AS_Coconut_Traders_Setup_V82.5.exe` once. Keep desktop shortcuts selected. For a portable installation, extract the entire portable ZIP together. Keep `ASCT_AllInOne.exe`, `ASCT_Sales.exe`, `ASCT_Stock.exe`, `ASCT_Owner.exe` and `_internal` together. Use your usual Windows account.
-3. V82.5 adds a table for held bills in the same database. Before adding the table, the app makes a verified SQLite backup of the existing database in `Backups`. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
+2. Extract the Setup ZIP and run `AS_Coconut_Traders_Setup_V82.6.exe` once. Keep desktop shortcuts selected. For a portable installation, extract the entire portable ZIP together. Keep `ASCT_AllInOne.exe`, `ASCT_Sales.exe`, `ASCT_Stock.exe`, `ASCT_Owner.exe` and `_internal` together. Use your usual Windows account.
+3. V82.6 uses the same database as V82.5. When moving from a version without held bills, the app makes a verified SQLite backup in `Backups` before adding the table. If this backup fails the upgrade stops. Daily snapshots go in `Automatic_Backups`. The **Back up** button saves a separate verified database file.
 4. Verify shop identity, recent bills, customer balances and quantities. If a familiar account appears blank, close the app and check your Windows profile and original folder before entering any transactions. Never use **Complete business reset** to upgrade.
 5. Check one existing bill in **Bill history → View bill → Print preview**. Match the printer tray to the selected A6 or A5 size. Physical printing depends on the installed printer and PDF viewer. WhatsApp messages and attachments need manual review and sending.
 
 To roll back, close all the apps and any older version and retain a separate copy of the whole V82 data folder. Restore the full pre-upgrade folder alongside your old application only after accounting for any transactions added since the backup. A database snapshot alone does not include external receipts or owner PIN files.
 
+## Customer balances and bags
+
+- Open **Customers**, or use **+** beside Customer on New Bill. Enter the old unpaid amount in **Old pending** or the unused deposit in **Unused advance**. Leave both blank for a settled account. **Save Customer** stores the details together. **Save & bill** also selects that customer on New Bill. Use **New customer** to leave edit mode.
+- The table shows the current due or advance. Selecting a customer loads the original opening amount for correction. A correction requires confirmation and a verified backup. **Bulk balances** lets you update multiple opening amounts. Opening amounts are carried forward separately from sales and payments. Do not enter a balance again if its original bills are already in this app. Enter subsequent payments in **Customer Ledger**.
+- In Purchase & Stock or All-in-One, choose **Packing Bag** on Purchases or **Buy bags** for a separate bag purchase. If you already have bags on hand, use **Bag stock & price** to set the actual stock and selling rate. Record a purchase only once. On **New Bill** use **Add bags** or choose **Packing Bag** from Product. Use whole bags. The remaining count includes items in the cart. Saving the bill posts the stock change.
+
 ## Language and print
 
 In All-in-One or Sales, use **தமிழ் / EN** in the header, the label beside **Bill total**, or **Shop settings → Language & print**. Choose the app language and bill language independently. Choose portrait **A6** (105 × 148 mm) or **A5** (148 × 210 mm), then click **சேமி / Save**. The initial settings are English in both places and A6. Preferences stay in the current Windows account. Changing the language leaves the current cart open. In Purchase & Stock and Owner Dashboard the language button switches the local interface between English and Tamil without changing the print settings.
 
-Bill PDFs, previews, direct printing, WhatsApp bill images and customer statement PDFs use the output settings. Fixed-size sheets continue on additional pages when necessary. Print preview uses the monochrome print layout. The app asks the default Windows printer for the selected paper on that job. If the driver cannot confirm the size before printing, the app opens the PDF for manual printing instead. Check paper and use Actual size. Check the print queue before retrying a failed job.
+Bill PDFs, previews, direct printing, WhatsApp bill images and customer statement PDFs use the output settings. Fixed-size sheets continue on additional pages when necessary. Choose **Black & white** or **Colour** above the save buttons, in **Language & print** or in the F4 preview. The choice is remembered for future bills, reprints and print previews. The initial mode is black and white. Permanent bill PDFs and WhatsApp images remain in colour. Direct printing requests the paper and colour mode for this job only. If the printer cannot confirm the settings before printing, the app opens a matching print PDF for manual printing. Colour output requires a colour printer. Check paper and use Actual size. Check the print queue before retrying a failed job.
 
 The four bill variants have separate filenames, for example `_A5_TA.pdf`. Older PDFs are retained. Use **Recreate PDF** to refresh a previously saved copy after changing shop settings. Customer and shop details stay as entered. The bundled Noto Sans Tamil fonts use the SIL Open Font License in `fonts/OFL.txt`.
 
 ## Display settings
 
-V82.5 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
+V82.6 renders text, table rows, buttons and dashboard values at the monitor's native pixel density. Use the **−** and **+** buttons in the header or **Ctrl+−** and **Ctrl++** to adjust the size from 90% to 140%. Click the percentage or press **Ctrl+0** to return to 100%. These changes keep your current bill open. The app remembers the last size on this Windows account.
 
 The menu collapses to icons on smaller displays. Hover over an icon to see the page name or click the menu button next to the page title to expand it. Scroll to reach the lower panels.
 

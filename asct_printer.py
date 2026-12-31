@@ -10,6 +10,8 @@ class PrinterUnavailable(RuntimeError):
 
 # DMPAPER code, sheet width and height in millimetres.
 _PAPER = {'A5': (11, 148, 210), 'A6': (70, 105, 148)}
+_DM_COLOR = 0x800
+_DMCOLOR_MONOCHROME, _DMCOLOR_COLOR = 1, 2
 
 
 class _DevMode(ct.Structure):
@@ -19,7 +21,12 @@ class _DevMode(ct.Structure):
         ('size', ct.c_uint16), ('extra', ct.c_uint16), ('fields', ct.c_uint32),
         ('orientation', ct.c_short), ('paper', ct.c_short), ('length', ct.c_short),
         ('width', ct.c_short), ('scale', ct.c_short), ('copies', ct.c_short),
+        ('source', ct.c_short), ('quality', ct.c_short), ('color', ct.c_short),
     ]
+
+
+_MIN_MODE_SIZE = _DevMode.copies.offset + ct.sizeof(ct.c_short)
+_COLOR_MODE_SIZE = _DevMode.color.offset + ct.sizeof(ct.c_short)
 
 
 class _DocInfo(ct.Structure):
@@ -45,7 +52,7 @@ def _libraries():
     return spool, gdi
 
 
-def _printer_dc(spool, gdi, paper):
+def _printer_dc(spool, gdi, paper, *, colour=False):
     length = ct.c_uint32()
     spool.GetDefaultPrinterW(None, ct.byref(length))
     if not length.value:
@@ -60,13 +67,24 @@ def _printer_dc(spool, gdi, paper):
             return spool.DocumentPropertiesW(None, printer, name.value, out, source, flags)
 
         size = properties(None, None, 0)
-        if size < ct.sizeof(_DevMode):
+        if size < _MIN_MODE_SIZE:
             raise PrinterUnavailable('Cannot read the printer settings.')
-        request = ct.create_string_buffer(size)
-        result = ct.create_string_buffer(size)
+        # Some monochrome drivers expose only the shorter public prefix.
+        request = ct.create_string_buffer(max(size, ct.sizeof(_DevMode)))
+        result = ct.create_string_buffer(max(size, ct.sizeof(_DevMode)))
         mode = _DevMode.from_buffer(request)
-        if properties(request, None, 2) != 1 or mode.size < ct.sizeof(_DevMode):
+        if properties(request, None, 2) != 1 or not _MIN_MODE_SIZE <= mode.size <= size:
             raise PrinterUnavailable('Cannot read the printer settings.')
+        # The driver owns all bytes past dmSize. Only write dmColor if the
+        # driver advertises it, and verify the negotiated value before StartDoc.
+        supports_mode = bool(mode.fields & _DM_COLOR)
+        if colour and not supports_mode:
+            raise PrinterUnavailable('Printer does not advertise colour printing.')
+        requested = _DMCOLOR_COLOR if colour else _DMCOLOR_MONOCHROME
+        if supports_mode:
+            if mode.size < _COLOR_MODE_SIZE:
+                raise PrinterUnavailable('Cannot read the printer colour setting.')
+            mode.color = requested
         # Clear custom paper length, width and form name. Request portrait,
         # a standard sheet, 100% scale and one copy for this job alone.
         mode.fields &= ~(0x4 | 0x8 | 0x10000)
@@ -76,9 +94,13 @@ def _printer_dc(spool, gdi, paper):
         mode.scale, mode.copies = 100, 1
         # DM_IN_BUFFER | DM_OUT_BUFFER. Do not use DM_UPDATE.
         actual = _DevMode.from_buffer(result)
-        if (properties(result, request, 10) != 1 or actual.size < ct.sizeof(_DevMode)
+        if (properties(result, request, 10) != 1 or not _MIN_MODE_SIZE <= actual.size <= size
                 or actual.paper != mode.paper or actual.orientation != 1):
             raise PrinterUnavailable(f'Printer did not accept portrait {paper}.')
+        if supports_mode or actual.fields & _DM_COLOR:
+            if (not actual.fields & _DM_COLOR or actual.size < _COLOR_MODE_SIZE
+                    or actual.color != requested):
+                raise PrinterUnavailable('Printer did not accept the selected colour mode.')
         dc = gdi.CreateDCW('WINSPOOL', name.value, None, result)
         if not dc:
             raise PrinterUnavailable('Cannot open the printer driver.')
@@ -132,7 +154,7 @@ def _submit(gdi, dc, pages, paper, title, rect, dib):
         raise OSError(f'Check printer job {job} before reprinting. {exc}') from exc
 
 
-def print_pages(pages, paper, title):
+def print_pages(pages, paper, title, *, colour=False):
     """Submit one job containing all the supplied full-page PIL images."""
     if paper not in _PAPER:
         raise ValueError('Choose A6 or A5 paper.')
@@ -141,7 +163,7 @@ def print_pages(pages, paper, title):
     try:
         from PIL.ImageWin import Dib
         spool, gdi = _libraries()
-        dc = _printer_dc(spool, gdi, paper)
+        dc = _printer_dc(spool, gdi, paper, colour=colour)
     except (OSError, ImportError, AttributeError) as exc:
         raise PrinterUnavailable('Windows printing is unavailable.') from exc
     try:

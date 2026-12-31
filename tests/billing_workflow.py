@@ -226,7 +226,7 @@ def test_language_and_paper_dialog():
         page=win.winfo_children()[0]
         for row,col in rows:
             page.grid_slaves(row=row,column=col)[0].invoke()
-        page.grid_slaves(row=5,column=2 if save else 1)[0].invoke()
+        page.grid_slaves(row=6,column=2 if save else 1)[0].invoke()
         root.update()
         assert not win.winfo_exists()
     nav.buttons['New Bill'].invoke()
@@ -244,8 +244,9 @@ def test_language_and_paper_dialog():
     with patch.object(root,'report_callback_exception',side_effect=lambda *args:failures.append(args)):
         click_choices(header.language,[(1,1),(2,1),(3,2)],False)
         equal(billing_options.app_language,'en')
-        click_choices(header.language,[(1,1),(2,2),(3,2)])
+        click_choices(header.language,[(1,1),(2,2),(3,2),(4,2)])
         stored=BillingOptions(DATA)
+        assert stored.print_colour and colour_btn.kind=='primary'
         equal((stored.app_language,stored.bill_language,stored.paper),('ta','en','A5'))
         equal(page_title.get(),'New Bill')
         equal(header.heading.cget('text'),'புதிய பில்')
@@ -270,7 +271,9 @@ def test_language_and_paper_dialog():
         equal(cart_total(),120)
         equal(paid_text.get(),'31')
         equal(bill_method.get(),'UPI')
-        click_choices(output_options,[(2,2)])
+        assert BillingOptions(DATA).print_colour
+        click_choices(output_options,[(2,2),(4,1)])
+        assert not BillingOptions(DATA).print_colour and mono_btn.kind=='primary'
         equal(billing_options.bill_language,'en')
         clear_cart()
     assert not failures,failures
